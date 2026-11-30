@@ -19,6 +19,8 @@ use serde_json::{json, Map, Value};
 /// The legacy shell hook's file name.
 pub const LEGACY_SCRIPT: &str = "attention-hook.sh";
 
+pub use clawdbuddy_core::remote::MARKER;
+
 /// One hook the app installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HookSpec {
@@ -77,9 +79,35 @@ pub enum StatusLine {
     Foreign,
 }
 
-/// Classify a settings.json's `statusLine`.
+/// Which command the hooks run: this computer's binary, or a remote
+/// server's inbox one-liner ([`clawdbuddy_core::remote::hook_command`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Form {
+    /// `<exe> hook <args>`.
+    Local(PathBuf),
+    /// The server writes the hook's input into its inbox; the inbox stream
+    /// brings it here.
+    Remote,
+}
+
+impl Form {
+    /// The command line for one hook.
+    pub fn command(&self, args: &str) -> String {
+        match self {
+            Form::Local(exe) => hook_command(exe, args),
+            Form::Remote => clawdbuddy_core::remote::hook_command(args),
+        }
+    }
+}
+
+/// Classify a settings.json's `statusLine`. A remote server's is
+/// `Ours(`[`MARKER`]`)`.
 pub fn status_line_of(root: &Map<String, Value>) -> StatusLine {
     let Some(sl) = root.get("statusLine").filter(|v| !v.is_null()) else { return StatusLine::Absent };
+    let cmd = sl.get("command").and_then(Value::as_str).unwrap_or("");
+    if clawdbuddy_core::remote::hook_args(cmd).as_deref() == Some(STATUS_LINE_ARGS) {
+        return StatusLine::Ours(MARKER.to_owned());
+    }
     let Some((exe, rest)) = sl.get("command").and_then(Value::as_str).and_then(first_word) else {
         return StatusLine::Foreign;
     };
@@ -168,6 +196,11 @@ pub enum Owner {
     },
     /// Runs `attention-hook.sh`.
     Legacy,
+    /// A remote server's inbox one-liner ([`Form::Remote`]).
+    Remote {
+        /// The arguments it was made for.
+        args: String,
+    },
     /// Someone else's hook.
     Foreign,
 }
@@ -192,6 +225,9 @@ fn is_legacy(cmd: &str) -> bool {
 pub fn owner(cmd: &str) -> Owner {
     if is_legacy(cmd) {
         return Owner::Legacy;
+    }
+    if let Some(args) = clawdbuddy_core::remote::hook_args(cmd).filter(|a| a != STATUS_LINE_ARGS) {
+        return Owner::Remote { args };
     }
     let Some((exe, rest)) = first_word(cmd) else { return Owner::Foreign };
     let mut words = rest.split_whitespace();
@@ -233,6 +269,9 @@ pub enum HookError {
     Shape(&'static str),
     /// File I/O.
     Io(io::Error),
+    /// A remote server's settings.json couldn't be read or written (the
+    /// sentence to show).
+    Remote(String),
 }
 
 impl std::fmt::Display for HookError {
@@ -243,6 +282,7 @@ impl std::fmt::Display for HookError {
             }
             HookError::Shape(w) => write!(f, "Unsupported settings.json layout: {w}. Nothing was written."),
             HookError::Io(e) => write!(f, "{}", crate::errors::io_message(e)),
+            HookError::Remote(e) => write!(f, "{e}"),
         }
     }
 }
@@ -275,11 +315,18 @@ fn render(root: Map<String, Value>) -> String {
 /// at `exe`. Legacy and stale entries are rewritten in place; duplicates of
 /// ours are dropped; foreign hooks are untouched.
 pub fn merge(text: Option<&str>, exe: &Path) -> Result<String, HookError> {
+    merge_form(text, &Form::Local(exe.to_owned()))
+}
+
+/// [`merge`] for either command form: a remote server's settings.json gets
+/// [`Form::Remote`]. Entries of the other form are ours too, and are
+/// replaced.
+pub fn merge_form(text: Option<&str>, form: &Form) -> Result<String, HookError> {
     let mut root = parse_root(text)?;
     let hooks = root.entry("hooks").or_insert_with(|| Value::Object(Map::new()));
     let hooks = hooks.as_object_mut().ok_or(HookError::Shape("\"hooks\" isn't an object"))?;
     for spec in HOOKS {
-        let cmd = hook_command(exe, spec.args);
+        let cmd = form.command(spec.args);
         let list = hooks.entry(spec.event).or_insert_with(|| Value::Array(Vec::new()));
         let list = list.as_array_mut().ok_or(HookError::Shape("a hook event isn't a list"))?;
         let mut placed = false;
@@ -340,7 +387,7 @@ pub fn merge(text: Option<&str>, exe: &Path) -> Result<String, HookError> {
     // The status line, where the context used and the plan's usage come
     // from: taken when it is free (or already ours), never from the user's own.
     if status_line_of(&root) != StatusLine::Foreign {
-        root.insert("statusLine".into(), json!({ "type": "command", "command": hook_command(exe, STATUS_LINE_ARGS) }));
+        root.insert("statusLine".into(), json!({ "type": "command", "command": form.command(STATUS_LINE_ARGS) }));
     }
     Ok(render(root))
 }
@@ -404,6 +451,13 @@ impl HookStatus {
 
 /// Check a settings.json against [`HOOKS`] and `exe`.
 pub fn status(text: Option<&str>, exe: &Path) -> HookStatus {
+    status_form(text, &Form::Local(exe.to_owned()))
+}
+
+/// [`status`] for either command form. Entries of the other form (a local
+/// binary's hooks in a remote server's settings.json, or the other way
+/// round) read as stale.
+pub fn status_form(text: Option<&str>, form: &Form) -> HookStatus {
     let root = match parse_root(text) {
         Ok(r) => r,
         Err(e) => return HookStatus::Unreadable(e.to_string()),
@@ -426,14 +480,28 @@ pub fn status(text: Option<&str>, exe: &Path) -> HookStatus {
     if all.contains(&Owner::Legacy) {
         return HookStatus::Legacy;
     }
-    let want = quote_exe(exe);
-    // Another binary, or one that won't be there later (a disk image, a zip).
-    let stale = |e: &str| quote_exe(Path::new(e)) != want || clawdbuddy_core::launch::unstable(Path::new(e)).is_some();
-    if let Some(Owner::Ours { exe: other, .. }) =
-        all.iter().find(|o| matches!(o, Owner::Ours { exe: e, .. } if stale(e)))
-    {
-        return HookStatus::Stale(other.clone());
+    // Another binary, or one that won't be there later (a disk image, a
+    // zip); or the other form.
+    let stale = |e: &str| match form {
+        Form::Local(exe) => {
+            e == MARKER
+                || quote_exe(Path::new(e)) != quote_exe(exe)
+                || clawdbuddy_core::launch::unstable(Path::new(e)).is_some()
+        }
+        Form::Remote => e != MARKER,
+    };
+    let exe_of = |o: &Owner| match o {
+        Owner::Ours { exe, .. } => Some(exe.clone()),
+        Owner::Remote { .. } => Some(MARKER.to_owned()),
+        Owner::Legacy | Owner::Foreign => None,
+    };
+    if let Some(other) = all.iter().filter_map(exe_of).find(|e| stale(e)) {
+        return HookStatus::Stale(other);
     }
+    let args_of = |o: Owner| match (o, form) {
+        (Owner::Ours { args, .. }, Form::Local(_)) | (Owner::Remote { args }, Form::Remote) => Some(args),
+        _ => None,
+    };
     let complete = HOOKS.iter().all(|spec| {
         hooks
             .and_then(|h| h.get(spec.event))
@@ -445,7 +513,7 @@ pub fn status(text: Option<&str>, exe: &Path) -> HookStatus {
             .flatten()
             .filter(|h| h.get("timeout").and_then(Value::as_u64) == Some(HOOK_TIMEOUT_SECS))
             .filter_map(command_of)
-            .any(|c| matches!(owner(c), Owner::Ours { args, .. } if args == spec.args))
+            .any(|c| args_of(owner(c)).is_some_and(|a| a == spec.args))
     });
     // The status line is ours to set unless the user has their own.
     let line_ok = match status_line_of(&root) {
@@ -465,17 +533,26 @@ pub fn status(text: Option<&str>, exe: &Path) -> HookStatus {
 pub enum HookOp {
     /// Install (or update) the hooks for this executable.
     Install(PathBuf),
+    /// Install (or update) a remote server's hooks ([`Form::Remote`]).
+    InstallRemote,
     /// Remove them.
     Remove,
 }
 
 impl HookOp {
-    fn run(&self, text: Option<&str>) -> Result<String, HookError> {
+    pub(crate) fn run(&self, text: Option<&str>) -> Result<String, HookError> {
         match self {
             HookOp::Install(exe) => merge(text, exe),
+            HookOp::InstallRemote => merge_form(text, &Form::Remote),
             HookOp::Remove => remove(text),
         }
     }
+}
+
+/// `after` differs from `before` (`None`: no file), formatting aside.
+pub(crate) fn differs(before: Option<&str>, after: &str) -> bool {
+    let parse = |s: &str| serde_json::from_str::<Value>(s).ok();
+    before.is_none_or(|b| parse(b) != parse(after))
 }
 
 /// A pending change to one account's settings.json, for the diff view.
@@ -494,11 +571,7 @@ pub struct HookPlan {
 impl HookPlan {
     /// Applying would change anything (ignoring formatting).
     pub fn changes(&self) -> bool {
-        let parse = |s: &str| serde_json::from_str::<Value>(s).ok();
-        match &self.before {
-            None => true,
-            Some(b) => parse(b) != parse(&self.after),
-        }
+        differs(self.before.as_deref(), &self.after)
     }
 
     /// Write it. The file is read again first: if Claude Code (or anyone)
@@ -536,6 +609,15 @@ impl HookPlan {
     }
 }
 
+/// A remote server's key (`ssh://…`) is no folder here: its hooks go over
+/// SSH ([`super::remote`]).
+fn not_remote(config_dir: &Path) -> Result<(), HookError> {
+    if clawdbuddy_core::remote::is_remote(config_dir) {
+        return Err(HookError::Remote("A remote server's hooks are installed over SSH.".into()));
+    }
+    Ok(())
+}
+
 fn read_opt(path: &Path) -> Result<Option<String>, HookError> {
     match fs::read_to_string(path) {
         Ok(s) => Ok(Some(s)),
@@ -546,6 +628,7 @@ fn read_opt(path: &Path) -> Result<Option<String>, HookError> {
 
 /// Plan installing (or updating) the hooks in one config dir.
 pub fn plan_install(config_dir: &Path, exe: &Path) -> Result<HookPlan, HookError> {
+    not_remote(config_dir)?;
     let path = config_dir.join("settings.json");
     let before = read_opt(&path)?;
     let op = HookOp::Install(exe.to_owned());
@@ -555,6 +638,7 @@ pub fn plan_install(config_dir: &Path, exe: &Path) -> Result<HookPlan, HookError
 
 /// Plan removing the hooks from one config dir.
 pub fn plan_uninstall(config_dir: &Path) -> Result<HookPlan, HookError> {
+    not_remote(config_dir)?;
     let path = config_dir.join("settings.json");
     let before = read_opt(&path)?;
     let op = HookOp::Remove;
@@ -564,6 +648,9 @@ pub fn plan_uninstall(config_dir: &Path) -> Result<HookPlan, HookError> {
 
 /// Hook status of one config dir.
 pub fn dir_status(config_dir: &Path, exe: &Path) -> HookStatus {
+    if let Err(e) = not_remote(config_dir) {
+        return HookStatus::Unreadable(e.to_string());
+    }
     match read_opt(&config_dir.join("settings.json")) {
         Ok(t) => status(t.as_deref(), exe),
         Err(e) => HookStatus::Unreadable(e.to_string()),

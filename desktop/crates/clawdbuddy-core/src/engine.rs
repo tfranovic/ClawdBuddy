@@ -3,7 +3,7 @@
 //! the clock, and performs the writes it asks for.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -296,8 +296,9 @@ impl Engine {
         }
         self.scheduler.cadence = Cadence::from_settings(settings.poll_interval, settings.poll_interval_explicit);
         // A newly added account has never been polled, so it is due at once.
-        if settings.config_dirs != self.settings.config_dirs || settings.codex_dirs != self.settings.codex_dirs {
-            self.accounts.retain(|k, _| settings.config_dirs.contains(k) || settings.codex_dirs.contains(k));
+        let claude = settings.claude_accounts();
+        if claude != self.settings.claude_accounts() || settings.codex_dirs != self.settings.codex_dirs {
+            self.accounts.retain(|k, _| claude.contains(k) || settings.codex_dirs.contains(k));
         }
         self.settings = settings;
     }
@@ -315,8 +316,8 @@ impl Engine {
     /// One live hook event.
     pub fn on_hook_event(&mut self, ev: &HookEvent, now: i64) {
         if ev.kind.sends_messages() {
-            match ev.account.as_ref().and_then(|a| self.settings.config_dirs.iter().find(|d| *d == a)) {
-                Some(d) => self.accounts.entry(d.clone()).or_default().note_activity(ev.ts),
+            match ev.account.as_ref().and_then(|a| self.settings.claude_accounts().into_iter().find(|d| d == a)) {
+                Some(d) => self.accounts.entry(d).or_default().note_activity(ev.ts),
                 None => self.unattributed_activity = self.unattributed_activity.max(Some(ev.ts)),
             }
         }
@@ -481,7 +482,7 @@ impl Engine {
 
     /// A configured account, Claude or Codex.
     fn is_account(&self, dir: &PathBuf) -> bool {
-        self.settings.config_dirs.contains(dir) || self.is_codex(dir)
+        self.settings.claude_accounts().contains(dir) || self.is_codex(dir)
     }
 
     /// A Codex account ([`crate::codex`]); the rest are Claude config dirs.
@@ -561,7 +562,8 @@ impl Engine {
     fn source(&self, dir: &PathBuf, now: i64) -> Source {
         let empty = AccountState::default();
         match probe::choose_source(self.accounts.get(dir).unwrap_or(&empty), self.unattributed_activity, now) {
-            Source::Probe if !self.claude_found => Source::Usage,
+            // A remote server's probe runs its own `claude`.
+            Source::Probe if !self.claude_found && !crate::remote::is_remote(dir) => Source::Usage,
             s => s,
         }
     }
@@ -595,7 +597,7 @@ impl Engine {
 
     /// The earliest account's next poll: (unix seconds, reason).
     fn next_due(&self, now: i64) -> Option<(i64, PollReason)> {
-        self.settings.config_dirs.iter().map(|d| self.account_due(d, now)).min_by_key(|(t, _)| *t)
+        self.settings.claude_accounts().iter().map(|d| self.account_due(d, now)).min_by_key(|(t, _)| *t)
     }
 
     /// `Some(reason)` when some account's `/usage` poll is due now.
@@ -608,7 +610,7 @@ impl Engine {
     pub fn begin_poll(&mut self, now: i64) -> Option<PollPlan> {
         let reason = self.poll_due(now)?;
         let accounts: Vec<PathBuf> =
-            self.settings.config_dirs.iter().filter(|d| self.account_due(d, now).0 <= now).cloned().collect();
+            self.settings.claude_accounts().into_iter().filter(|d| self.account_due(d, now).0 <= now).collect();
         let plans = accounts
             .iter()
             .map(|d| match self.source(d, now) {
@@ -634,7 +636,7 @@ impl Engine {
     /// Returns whether any account's numbers changed.
     pub fn on_status_usage(&mut self, now: i64, numbers: &HashMap<String, crate::statusline::StatusNumbers>) -> bool {
         let mut changed: Vec<PathBuf> = Vec::new();
-        for dir in self.settings.config_dirs.clone() {
+        for dir in self.settings.claude_accounts() {
             // Every session's status line carries the figures of its own
             // last reply, and an idle session's are old (and can be for a
             // window that has since rolled over). So all the fresh files
@@ -744,8 +746,9 @@ impl Engine {
     /// accounts included (for them an expired or refused token is one too).
     fn all_auth(&self) -> bool {
         let error = |d: &PathBuf| self.accounts.get(d).and_then(|a| a.last_error.as_ref());
-        !self.settings.config_dirs.is_empty()
-            && self.settings.config_dirs.iter().all(|d| error(d).is_some_and(UsageError::is_auth))
+        let claude = self.settings.claude_accounts();
+        !claude.is_empty()
+            && claude.iter().all(|d| error(d).is_some_and(UsageError::is_auth))
             && self.settings.codex_dirs.iter().all(|d| error(d).is_some_and(codex_signed_out))
     }
 
@@ -763,7 +766,7 @@ impl Engine {
         // a higher % than a Claude account's (a trial: Claude comes first).
         let codex = self.settings.codex_dirs.clone();
         self.active = self.selector.choose_preferring(&sessions, |k| !codex.contains(k));
-        if self.active != prev_active && self.settings.config_dirs.len() > 1 {
+        if self.active != prev_active && self.settings.claude_accounts().len() > 1 {
             if let Some(a) = &self.active {
                 log::info!("active plan: {}", a.display());
             }
@@ -802,6 +805,26 @@ impl Engine {
     /// The shown account has missed three polls in a row.
     pub fn stale(&self, now: i64) -> bool {
         self.active_state().is_some_and(|a| a.is_stale(now))
+    }
+
+    /// `ac` and `ai` as of `now`, and the accounts `ac` lists (by key, in
+    /// its order): every account's last reading in the board's order
+    /// ([`Settings::board_accounts`]), when two or more have one
+    /// ([`crate::payload::pick_accounts`]).
+    fn accounts_field(&self, now: DateTime<Utc>) -> Option<(String, u8, Vec<PathBuf>)> {
+        let board = self.settings.board_accounts();
+        let readings: Vec<Option<&UsageReading>> =
+            board.iter().map(|a| self.accounts.get(&a.key).and_then(|s| s.last.as_ref())).collect();
+        let with: Vec<bool> = readings.iter().map(Option::is_some).collect();
+        let active = self.active.as_ref().and_then(|a| board.iter().position(|b| &b.key == a));
+        let keep = crate::payload::pick_accounts(&with, active)?;
+        let ai = keep.iter().position(|&i| Some(i) == active)?;
+        let ac = keep
+            .iter()
+            .map(|&i| crate::payload::ac_entry(&board[i].label, board[i].provider, readings[i], now))
+            .collect::<Vec<_>>()
+            .join("|");
+        Some((ac, ai as u8, keep.iter().map(|&i| board[i].key.clone()).collect()))
     }
 
     /// The next write, if one is due. Call [`Engine::mark_written`] after a
@@ -913,6 +936,23 @@ impl Engine {
                         .find(|d| d.id == id)
                         .map_or_else(|| format!("{id:02x}"), crate::team::encode_detail)
                 });
+            }
+            // Every account's last numbers, a limits page each on the
+            // device, and which account each desk works for.
+            if let Some((ac, ai, keys)) = self.accounts_field(utc(now)) {
+                p.ac = Some(ac);
+                p.ai = Some(ai);
+                if tv != 0 {
+                    p.ta = Some(
+                        self.desks
+                            .iter()
+                            .map(|d| {
+                                let i = d.account.as_deref().and_then(|a| keys.iter().position(|k| k == Path::new(a)));
+                                i.and_then(|i| char::from_digit(i as u32, 10)).unwrap_or('-')
+                            })
+                            .collect(),
+                    );
+                }
             }
             [p.k1, p.k2, p.k3] = k.map(Some);
             p.th = Some(th);
@@ -1064,7 +1104,9 @@ impl Engine {
             paused_until: self
                 .active
                 .as_ref()
-                .or(self.settings.config_dirs.first())
+                .cloned()
+                .or_else(|| self.settings.claude_accounts().first().cloned())
+                .as_ref()
                 .and_then(|d| self.accounts.get(d))
                 .filter(|a| a.backoff.throttled())
                 .and_then(|a| a.backoff.until())
@@ -2134,5 +2176,64 @@ mod tests {
         fresh.restore_blocks(&blocks, T0 + 500);
         assert_eq!(fresh.begin_codex_poll(T0 + 500), None, "restored");
         assert_eq!(fresh.begin_codex_poll(T0 + 2100), Some(vec![cx]));
+    }
+
+    const REMOTE: &str = "remotes = work\nremote_work_host = 10.0.0.5\nremote_work_user = me\n";
+
+    // A remote server is a Claude account: polled in the Claude plan after
+    // the local folders, its events attributed to it, its blocks kept, and
+    // its probe allowed without a local `claude`.
+    #[test]
+    fn a_remote_server_is_a_claude_account() {
+        let mut e = Engine::new(settings(REMOTE));
+        let (local, work) = (PathBuf::from("/h/.claude"), PathBuf::from("ssh://work"));
+        let plan = e.begin_poll(T0).unwrap();
+        assert_eq!(plan.accounts, vec![local.clone(), work.clone()]);
+        e.on_poll_results(T0, vec![(local.clone(), Ok(reading(10))), (work.clone(), Ok(reading(5)))]);
+        e.on_hook_event(&HookEvent { account: Some(work.clone()), ..ev(T0 + 10, "UserPromptSubmit") }, T0 + 10);
+        assert_eq!(e.unattributed_activity, None, "the server's prompt is the server's");
+        e.set_claude_found(false);
+        assert_eq!(e.source(&work, T0 + 60), Source::Probe, "the server runs its own claude");
+        assert_eq!(e.source(&local, T0 + 60), Source::Usage);
+        // The selector follows a rise there.
+        e.on_poll_results(T0 + 300, vec![(work.clone(), Ok(reading(9)))]);
+        assert_eq!(e.status(T0 + 300).active_account, Some(work.clone()));
+        // Removing the server drops it.
+        e.update_settings(settings(""));
+        assert!(!e.accounts.contains_key(&work));
+    }
+
+    // `ac` lists every account with a reading (and those without, as `?`)
+    // in the board's order once two have one; `ai` is the shown one; `ta`
+    // seats each desk with its account.
+    #[test]
+    fn every_accounts_limits_go_out() {
+        let mut e = Engine::new(settings(&format!("team_view = on\nconfig_dirs = ~/.claude, ~/.claude-x\n{REMOTE}")));
+        let (local, work) = (PathBuf::from("/h/.claude"), PathBuf::from("ssh://work"));
+        e.on_poll_results(T0, vec![(local.clone(), Ok(reading(10)))]);
+        let w = write(&mut e, T0).unwrap();
+        assert_eq!((w.payload.ac.as_deref(), w.payload.ai), (None, None), "one account read: classic only");
+        e.on_poll_results(T0 + 1, vec![(work.clone(), Ok(reading(30)))]);
+        let desk = |acct: Option<&str>| crate::team::Desk { account: acct.map(str::to_owned), ..Default::default() };
+        e.set_team(crate::team::Team {
+            tm: "a3w00api|b4w00web|c5w00db".into(),
+            tx: String::new(),
+            desks: vec![desk(Some("ssh://work")), desk(Some("/h/.claude")), desk(None)],
+        });
+        let w = e.next_write(T0 + 1, HostClock::default()).unwrap();
+        // The local account still shows: no rise yet, and its first reading
+        // came first (same %-less tie rules as before).
+        let shown = e.status(T0 + 1).active_account.unwrap();
+        assert_eq!(
+            w.payload.ac.as_deref(),
+            Some("palocal,10,60,10,1440|pax,?,?,?,?|pawork,30,60,10,1440"),
+            "board order, the unread one as ?"
+        );
+        assert_eq!(w.payload.ai, Some(if shown == local { 0 } else { 2 }));
+        assert_eq!(w.payload.ta.as_deref(), Some("20-"));
+        // Without the team view, no `ta`.
+        e.update_settings(settings(&format!("config_dirs = ~/.claude, ~/.claude-x\n{REMOTE}")));
+        let w = e.next_write(T0 + 2, HostClock::default()).unwrap();
+        assert!(w.payload.ac.is_some() && w.payload.ta.is_none());
     }
 }

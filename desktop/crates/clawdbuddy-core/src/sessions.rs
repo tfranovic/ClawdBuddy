@@ -72,7 +72,8 @@ pub fn process_alive(_pid: u32) -> bool {
 /// The sessions listed under each config dir, by session id.
 pub fn read_all<P: AsRef<Path>>(config_dirs: &[P]) -> HashMap<String, Running> {
     let mut out = HashMap::new();
-    for dir in config_dirs {
+    // A remote server's sessions come over its inbox stream, never from here.
+    for dir in config_dirs.iter().filter(|d| !crate::remote::is_remote(d.as_ref())) {
         let Ok(entries) = fs::read_dir(dir.as_ref().join("sessions")) else { continue };
         for e in entries.flatten() {
             let path = e.path();

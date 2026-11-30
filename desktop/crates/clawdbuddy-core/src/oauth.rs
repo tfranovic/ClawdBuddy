@@ -130,6 +130,10 @@ fn file_token(config_dir: &Path) -> Option<Token> {
 /// left behind); elsewhere the credentials file. `None` when there is none
 /// to read.
 pub fn read_token(config_dir: &Path, home: &Path, now: i64) -> Option<Token> {
+    // A remote server's token is read over SSH ([`crate::remote::poll`]).
+    if crate::remote::is_remote(config_dir) {
+        return None;
+    }
     if cfg!(target_os = "macos") {
         let keychain = keychain_token(config_dir, home);
         if keychain.as_ref().is_some_and(|t| !t.expired(now)) {
@@ -287,7 +291,14 @@ pub fn fetch_usage(token: &Token, now: DateTime<Utc>) -> Result<UsageReading, Us
 /// Read one account from the endpoint. `Ok(None)` when it has no readable
 /// token (the caller falls back to `claude -p /usage`).
 pub fn poll_endpoint(config_dir: &Path, home: &Path, now: DateTime<Utc>) -> Option<Result<UsageReading, UsageError>> {
-    let token = read_token(config_dir, home, now.timestamp())?;
+    poll_with_token(read_token(config_dir, home, now.timestamp()), now)
+}
+
+/// Read one account from the endpoint with a token found elsewhere (a
+/// remote server's credentials file, read over SSH). `None` without one; an
+/// expired token isn't sent.
+pub fn poll_with_token(token: Option<Token>, now: DateTime<Utc>) -> Option<Result<UsageReading, UsageError>> {
+    let token = token?;
     if token.expired(now.timestamp()) {
         return Some(Err(UsageError::TokenExpired));
     }

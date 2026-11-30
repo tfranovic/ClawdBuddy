@@ -151,26 +151,29 @@ pub fn carry_models(r: &mut UsageReading, last: Option<&UsageReading>, now: i64)
     }
 }
 
+/// The probe's arguments to `claude` (a remote server's probe runs the same
+/// line there, [`crate::remote::poll`]).
+pub const PROBE_ARGS: [&str; 13] = [
+    "-p",
+    "--model",
+    "haiku",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--tools",
+    "",
+    "--settings",
+    PROBE_SETTINGS,
+    PROBE_PROMPT,
+];
+
 /// The probe for one account, run from `cwd` (a fixed directory, so Claude
 /// Code keeps no per-project state for each place the app starts from).
 pub fn probe_command(claude: &Path, config_dir: &Path, home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(claude);
-    cmd.args([
-        "-p",
-        "--model",
-        "haiku",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--no-session-persistence",
-        "--strict-mcp-config",
-        "--tools",
-        "",
-        "--settings",
-        PROBE_SETTINGS,
-        PROBE_PROMPT,
-    ])
-    .current_dir(cwd);
+    cmd.args(PROBE_ARGS).current_dir(cwd);
     usage::for_account(&mut cmd, config_dir, home);
     cmd
 }
@@ -302,7 +305,7 @@ impl From<Result<UsageReading, UsageError>> for Polled {
 /// it (`None`: no token to ask it with). The endpoint's reading replaces the
 /// probe's; when it can't give one, the probe's stands and the miss rides
 /// along.
-fn after_week_only_probe(probe: UsageReading, endpoint: Option<Result<UsageReading, UsageError>>) -> Polled {
+pub(crate) fn after_week_only_probe(probe: UsageReading, endpoint: Option<Result<UsageReading, UsageError>>) -> Polled {
     let (result, idle, idle_miss) = match endpoint {
         Some(Ok(r)) => (Ok(r), true, None),
         Some(Err(e)) => (Ok(probe), false, Some(e)),
@@ -322,6 +325,11 @@ pub fn poll(
     now: DateTime<Utc>,
 ) -> Polled {
     let probe = |result, probe| Polled { result, idle: false, probe, idle_miss: None };
+    // A remote server's account is read over SSH ([`crate::remote::poll`]),
+    // never with this computer's `claude` or files.
+    if crate::remote::is_remote(config_dir) {
+        return probe(Err(UsageError::Spawn("a remote account is read over SSH".into())), ProbeRun::NotRun);
+    }
     match (plan, claude) {
         (Plan::Known(r), _) => probe(Ok(r.clone()), ProbeRun::NotRun),
         (Plan::Usage, _) | (Plan::Probe { .. }, None) => poll_idle(claude, config_dir, home, now).into(),

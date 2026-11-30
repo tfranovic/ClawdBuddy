@@ -143,7 +143,7 @@ pub struct TeamEvent {
     pub detail: Option<String>,
     /// `+k=v,k=v`: the permission mode `pm`, model `md`, title `tt`,
     /// background agents at a Stop `bg`, an interrupted tool `int`, a
-    /// StopFailure's error `er`.
+    /// StopFailure's error `er`, the account `acct` ([`encode_account`]).
     pub extras: Vec<(String, String)>,
     /// Name of the session's working directory.
     pub project: String,
@@ -181,6 +181,48 @@ pub fn parse_line(line: &str) -> Option<TeamEvent> {
         extras,
         project: rest.to_owned(),
     })
+}
+
+/// An account key as a `team.log` extra's value: no space, `,`, `=` or `+`
+/// (the line's and the extras' separators), so those, `%` and control
+/// characters are written `%XX`.
+pub fn encode_account(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    for c in key.chars() {
+        if matches!(c, '%' | ' ' | ',' | '=' | '+') || c.is_control() {
+            let mut b = [0u8; 4];
+            for byte in c.encode_utf8(&mut b).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The account key an extra's value encodes ([`encode_account`]).
+pub fn decode_account(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = b.get(i + 1..i + 3).filter(|_| b[i] == b'%').and_then(|h| {
+            let h = std::str::from_utf8(h).ok()?;
+            u8::from_str_radix(h, 16).ok()
+        });
+        match hex {
+            Some(x) => {
+                out.push(x);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// What the detail card says about a desk.
@@ -230,6 +272,9 @@ pub struct Desk {
     /// prompt is up, or its turn ended (or failed) within
     /// [`IDLE_TTL_SECS`] and nobody has picked it up. The pet's mood.
     pub blocked: bool,
+    /// The session's account (`+acct=`): a config dir, or a remote
+    /// server's `ssh://<name>`. `None` when no event said.
+    pub account: Option<String>,
     /// For the detail card.
     pub detail: Detail,
 }
@@ -264,6 +309,7 @@ struct Session {
     tasks: (u32, u32),
     subs: BTreeMap<String, Sub>,
     ended: bool,
+    account: Option<String>,
 }
 
 impl Session {
@@ -344,6 +390,9 @@ fn desks_seated(events: &[TeamEvent], now: i64, beside: &Beside, arrived: &HashM
         // session's project is the main agent's, unless nothing else is known.
         if !ev.project.is_empty() && (ev.agent.is_none() || s.project.is_empty()) {
             s.project.clone_from(&ev.project);
+        }
+        if let Some(a) = ev.extra("acct").map(decode_account).filter(|a| !a.is_empty()) {
+            s.account = Some(a);
         }
         let name = ev.event.as_str();
         match name {
@@ -521,6 +570,7 @@ fn desks_seated(events: &[TeamEvent], now: i64, beside: &Beside, arrived: &HashM
             mode: mode_letter(&s.mode),
             model: model_letter(&model_name),
             blocked,
+            account: s.account.clone(),
             detail: Detail {
                 title: name,
                 project,
@@ -1347,5 +1397,25 @@ mod tests {
         assert_eq!(pet_energy(&[desk(Some(95))]), Some(0));
         assert_eq!(encode_pet(4, Some(2)), "42");
         assert_eq!(encode_pet(1, None), "1-");
+    }
+
+    #[test]
+    fn each_desk_knows_its_account() {
+        for key in ["/home/u/.claude", "ssh://work", "/Users/A B/my,claude=1+%", "C:\\Users\\u\\.claude"] {
+            let enc = encode_account(key);
+            assert!(!enc.contains([' ', ',', '=', '+']), "{enc}");
+            assert_eq!(decode_account(&enc), key);
+        }
+        assert_eq!(decode_account("100%"), "100%", "a stray % stays");
+        let t = 1000;
+        let evs = [
+            ev(t, &format!("SessionStart s1 - - +md=x,acct={} api", encode_account("/Users/A B/.claude"))),
+            ev(t + 1, "UserPromptSubmit s1 - - api"),
+            ev(t + 1, "UserPromptSubmit s2 - - +acct=ssh://work web"),
+            ev(t + 2, "UserPromptSubmit s3 - - web"),
+        ];
+        let d = desks(&evs, t + 3);
+        let accounts: Vec<Option<&str>> = d.iter().map(|d| d.account.as_deref()).collect();
+        assert_eq!(accounts, [Some("/Users/A B/.claude"), Some("ssh://work"), None]);
     }
 }

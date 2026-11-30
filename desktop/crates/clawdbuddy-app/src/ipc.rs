@@ -150,6 +150,11 @@ pub struct StatusSnapshot {
     /// `ResetCredits::MAX_EXPIRIES`); empty when unknown.
     #[serde(default)]
     pub resets_expiries: Vec<i64>,
+    /// Each remote server's inbox stream, in config order: connected since
+    /// when, last heard from, why it last went down. A server's usage
+    /// errors are in `errors` under its `ssh://<name>` key.
+    #[serde(default)]
+    pub remotes: Vec<clawdbuddy_core::remote::LinkStatus>,
 }
 
 impl StatusSnapshot {
@@ -219,6 +224,7 @@ impl StatusSnapshot {
             codex: reading.is_some_and(|r| r.provider == clawdbuddy_core::usage::Provider::Codex),
             resets_held: resets.as_ref().map(|c| c.held),
             resets_expiries: resets.map(|c| c.expiries.iter().map(|t| t.timestamp()).collect()).unwrap_or_default(),
+            remotes: s.remotes.clone(),
         }
     }
 
@@ -516,7 +522,29 @@ mod tests {
             },
             last_write_at: last_write,
             claude: None,
+            remotes: Vec::new(),
         }
+    }
+
+    // Each server's stream goes into the window's snapshot; an older file
+    // without them still reads.
+    #[test]
+    fn remote_links_reach_the_window() {
+        let mut s = status(connected(), true, Some(990));
+        s.remotes = vec![clawdbuddy_core::remote::LinkStatus {
+            name: "work".into(),
+            connected: true,
+            connected_since: Some(900),
+            last_ok_at: Some(995),
+            last_error: None,
+        }];
+        let snap = StatusSnapshot::from_status(&s, 1_000);
+        assert_eq!(snap.remotes, s.remotes);
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["remotes"][0]["name"], "work");
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("remotes");
+        assert!(serde_json::from_value::<StatusSnapshot>(old).unwrap().remotes.is_empty());
     }
 
     fn connected() -> LinkState {

@@ -299,6 +299,9 @@ pub enum UsageError {
     TokenRejected,
     /// The usage endpoint couldn't be reached.
     Offline(String),
+    /// A remote server couldn't be reached over SSH ([`crate::remote`]):
+    /// the whole sentence, "Can't reach work: …".
+    Unreachable(String),
 }
 
 impl std::fmt::Display for UsageError {
@@ -318,6 +321,7 @@ impl std::fmt::Display for UsageError {
             UsageError::TokenExpired => write!(f, "OAuth token expired; waiting for Claude Code to refresh it"),
             UsageError::TokenRejected => write!(f, "usage endpoint refused the OAuth token"),
             UsageError::Offline(e) => write!(f, "usage endpoint unreachable: {e}"),
+            UsageError::Unreachable(e) => write!(f, "{e}"),
         }
     }
 }
@@ -344,6 +348,7 @@ impl UsageError {
                 | UsageError::RateLimited { .. }
                 | UsageError::Throttled { .. }
                 | UsageError::Offline(_)
+                | UsageError::Unreachable(_)
         )
     }
 
@@ -402,6 +407,7 @@ impl UsageError {
                     .into()
             }
             UsageError::Offline(_) => format!("Couldn't reach Claude. {again}"),
+            UsageError::Unreachable(e) => format!("{e} {again}"),
         }
     }
 }
@@ -435,7 +441,7 @@ pub fn paused_clock(until: i64, utc_offset: i64) -> String {
     t.format("%H:%M").to_string()
 }
 
-fn snippet(s: &str) -> String {
+pub(crate) fn snippet(s: &str) -> String {
     let s = s.trim();
     let mut out: String = s.chars().take(160).collect();
     if s.chars().count() > 160 {

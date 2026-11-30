@@ -17,6 +17,9 @@ Linux build deps: `.github/actions/linux-desktop-deps/action.yml`.
 
 **Tests must never run a real `systemctl`, `launchctl` or `reg`** against the
 developer's machine: use the injectable `autostart::disable_legacy_with`.
+**Nor a real `ssh` against a host**: everything in `remote` takes a
+`remote::Runner` (tests fake it, or run the remote script with a local `sh`
+against a scratch `HOME`).
 GPUI UI tests use `gpui`'s `test-support` (`#[gpui::test]`); flashing hardware
 is faked behind `FlashHardware`.
 
@@ -29,7 +32,8 @@ is faked behind `FlashHardware`.
   CLI source), `probe` / `oauth` (usage sources), `cadence` (when to poll),
   `backoff`, `selector` (which account is shown), `events` (tails
   `events.log`), `attention`, `payload`, `buttons` (device button actions,
-  their config spelling and `k1`–`k3` codes), `rate`, `engine` (I/O-free state
+  their config spelling and `k1`–`k3` codes), `rate`, `remote` (Claude
+  accounts on other machines over SSH, see below), `engine` (I/O-free state
   machine: `next_write` / `mark_written`), `autostart` (systemd / XDG /
   LaunchAgent / Run key, legacy-daemon detection + `disable_legacy`),
   `launch`, `platform`.
@@ -79,8 +83,9 @@ is faked behind `FlashHardware`.
   meter in the panel, the rows and the Overview),
   window (`ui/`), `daemon.rs` (drives the engine on its own thread: 0.5 s
   tick, config re-read every 5 s and on `Command::ReloadSettings`),
-  `hooks/` (`clawdbuddy hook alert|clear|event` and the settings.json
-  installer), `ipc.rs` (single-instance lock, status file, command queues,
+  `hooks/` (`clawdbuddy hook alert|clear|event`, the settings.json
+  installer, and `hooks/remote.rs`, a server's hooks over SSH),
+  `remotes.rs` (the servers' inbox streams), `ipc.rs` (single-instance lock, status file, command queues,
   window lock), `onboarding.rs`, `boards.rs` (names, buy links,
   illustrations), `chime.rs`.
 
@@ -104,6 +109,12 @@ is faked behind `FlashHardware`.
   state and locks.
 - Config keys: `config_dirs`, `codex_dirs` (Codex homes; absent = the
   discovered default, empty = none: `Settings::apply_codex_default`),
+  `remotes` (server names, `[a-z0-9-]` 1–8, also the board label) with
+  `remote_<name>_host`, `_port` (22), `_user`, `_key` (identity file;
+  absent = agent / ssh defaults / `~/.ssh/config`), `_dir` (`~/.claude`)
+  and `_claude` (path of `claude` there): `Settings.remotes`, defaults left
+  out of the file, a removed server's keys removed; values can't hold `#`
+  (`RemoteServer::validate`),
   `poll_interval`, `heartbeat_interval`,
   `reset_chime` and `alert_chime` (device chimes; the old `chime` / `beep`
   keys are read when these are absent), `desktop_chime` (the same ding on
@@ -284,6 +295,82 @@ runs or shows (bar the Accounts page's trial note).
   tray panel in the second meter's place (`tray::header::Resets`, one row
   of `RESET_CHIPS` through the same `reset_chips`); the Linux/Windows menu
   has one `resets_row` line.
+
+## Remote servers (SSH)
+
+`clawdbuddy-core::remote`. A server is a Claude account keyed
+`ssh://<name>` (`remote::key` / `name_of` / `is_remote`), so the engine,
+selector and backoff keep `PathBuf` keys. **Such a key never touches the
+filesystem**: `sessions::read_all`, `oauth::read_token`,
+`codex::is_codex_dir`, `probe::poll`, `hooks::install::{plan_install,
+plan_uninstall, dir_status}` refuse it, and `parse_dir_list` drops an
+`ssh://` entry from `config_dirs`/`codex_dirs`. `Settings::claude_accounts`
+is the config dirs then the servers; the engine polls, attributes events
+and checks "all logged out" over that list, and the selector takes servers
+like local accounts.
+
+- **Transport**: the system `ssh` only, keys or agent, never a prompt:
+  `-T`, `BatchMode`, `ConnectTimeout=10`, `ServerAlive*`,
+  `StrictHostKeyChecking=yes` against `~/.ssh/known_hosts` and
+  `<state>/known_hosts`, `-i` + `IdentitiesOnly` with a key; on Unix
+  `ControlMaster=auto`, `ControlPath=<state>/ssh/%C` (0700, off when the
+  path wouldn't fit 100 bytes), `ControlPersist=600` (`remote::ssh_args`).
+  Exit 255 is SSH's own failure, read by `remote::classify` into
+  `SshError` (host key unknown/changed, auth refused, timeout, refused, no
+  route) with plain sentences ("Can't reach work: …"). Remote commands are
+  `sh -c '<script>'` with every word `remote::quote`d; `~/` paths become
+  `"$HOME"/…` (`quote_path`).
+- **Host keys / test**: `scan_host_key` (`ssh-keyscan -p -T 10`, then
+  `ssh-keygen -lf -` for fingerprints), `trust_host_key` appends to
+  `<state>/known_hosts`. `test_connection` → `TestReport` (OS, `claude` and
+  its version, folder, `.credentials.json`, a macOS server's Keychain
+  item); `passed()` needs the folder and a usage source.
+- **Usage** (`remote::poll`, in the Claude poll task after the local
+  accounts): `cat <dir>/.credentials.json` over SSH, the endpoint asked from
+  this computer (`oauth::poll_with_token`); no token, or an expired or
+  refused one, runs `claude --output-format json -p /usage` on the server
+  (`CLAUDE_CONFIG_DIR` unset for `~/.claude`; `remote_<name>_claude`, else
+  `sh -lc` with `remote::PATH_PREFIX`). The probe is `probe::PROBE_ARGS`
+  run there from `~/.clawdbuddy`, under the same `choose_source` rules (a
+  missing local `claude` doesn't stop a server's probe). Never refreshed,
+  never a local `claude`. An SSH failure is `UsageError::Unreachable`,
+  transient (backoff ladder).
+- **Hooks** (`hooks/remote.rs`, the same merge/diff/status as a folder
+  through `install::Form::Remote`): each `HookSpec` becomes
+  `remote::hook_command(args)`, a `sh -c` one-liner that writes its stdin to
+  `~/.clawdbuddy/inbox/<epoch>-<pid>-<args_with_underscores>.json` (`.tmp`
+  then renamed), `$0` = `clawdbuddy-remote` (the marker `owner` /
+  `status_line_of` look for). The status line is taken only when free and
+  prints nothing. `plan_install` / `plan_uninstall` / `status` read
+  `<dir>/settings.json` over SSH; `RemotePlan::apply` re-reads, redoes the
+  change if the file moved on, keeps `settings.json.bak` once, writes
+  through stdin. A local binary's entries on a server (or the remote form
+  locally) read as `Stale` and are replaced.
+- **Inbox stream** (`remotes.rs`): a thread per server runs
+  `ssh … remote::inbox_command` for as long as it lasts, reconnecting 5 s →
+  60 s (reset after a minute up). The loop prints `@@cb <name> <bytes>`
+  + file per inbox file (oldest first, then deleted; files over 10 min old
+  dropped), every 2 s `@@cs <alive> <bytes>` + file per
+  `<dir>/sessions/*.json` and `@@ce`, every 10 s `@@ok <epoch>`
+  (`remote::FrameParser`, pure). Each tick `Streams::drain` runs hook frames
+  through `hooks::run_for(…, Some("ssh://<name>"))` (or `status_line_for`),
+  stamped with the file's time when within 10 min; the overrides
+  (`event_line_for`, `team_line_for`, `statusline::digest_for`) put the
+  server's key in `events.log`, `team.log` and `statusline/`, and the
+  transcript is never opened locally. A snapshot replaces the server's part
+  of the running-sessions map (merged with the local `read_all`; dropped
+  while the stream is down). `StatusSnapshot.remotes`
+  (`remote::LinkStatus`: connected, since, last ok, last error).
+- **Board**: `team.log` lines carry `+acct=<key>` (`team::encode_account`;
+  local sessions from `account_of`), so each `Desk` has `account`.
+  `Settings::board_accounts` lists every account in the board's order (config
+  dirs, servers, Codex homes) with its label (`config::folder_label`:
+  `.claude` → `local`, else the name without `.` and `claude-`/`codex-`,
+  sanitised, 8 chars; a server's is its name; repeats get `2`, `3`). With two
+  or more readings `next_write` sends `ac` (≤ 4 entries, the shown one
+  always: `payload::pick_accounts`, `ac_entry`), `ai` and, with the team
+  view on, `ta`. `Payload::encode` drops `ac`/`ai`/`ta` after `lt` and
+  before `tm`/`tx`; `ta` never goes without `ac` and `tm`.
 
 ## Cadence and backoff
 

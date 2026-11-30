@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub use crate::buttons::{Button, ButtonAction};
 use crate::paths::Paths;
 use crate::platform::Appearance;
+pub use crate::remote::RemoteServer;
 use crate::themes::{self, FollowTheme, ThemePreset};
 
 /// Default seconds between `/usage` polls while a session is working
@@ -511,6 +512,12 @@ pub struct Settings {
     /// with an `auth.json`): what no `codex_dirs` key means, so saving an
     /// unchanged list doesn't pin it into the file.
     pub codex_default: Option<PathBuf>,
+    /// Remote servers, each a Claude account keyed `ssh://<name>`
+    /// ([`crate::remote`]): `remotes = work, gpu` and the
+    /// `remote_<name>_host` / `_port` / `_user` / `_key` / `_dir` /
+    /// `_claude` keys. A listed name without a host and user, a bad name or
+    /// a repeated one is left out.
+    pub remotes: Vec<RemoteServer>,
     /// `/usage` poll interval while a session is working (s, >= 10).
     pub poll_interval: u64,
     /// True when `poll_interval` came from the file or the env var, in which
@@ -672,6 +679,45 @@ fn on_off(v: Option<&str>, default: bool) -> bool {
 }
 
 impl Settings {
+    /// The Claude accounts: the config dirs, then the remote servers'
+    /// keys (`ssh://<name>`), in config order.
+    pub fn claude_accounts(&self) -> Vec<PathBuf> {
+        self.config_dirs.iter().cloned().chain(self.remotes.iter().map(RemoteServer::account)).collect()
+    }
+
+    /// The remote server an account key names.
+    pub fn remote(&self, account: &Path) -> Option<&RemoteServer> {
+        let name = crate::remote::name_of(account)?;
+        self.remotes.iter().find(|s| s.name == name)
+    }
+
+    /// Every account in the board's order (`ac`): the Claude config dirs,
+    /// the remote servers, the Codex homes, each with its label
+    /// ([`folder_label`]; a server's is its name). A label already taken
+    /// gets `2`, `3`, … (cut to fit 8 characters).
+    pub fn board_accounts(&self) -> Vec<BoardAccount> {
+        use crate::usage::Provider;
+        let raw = self
+            .config_dirs
+            .iter()
+            .map(|d| (d.clone(), folder_label(d, false), Provider::Claude))
+            .chain(self.remotes.iter().map(|s| (s.account(), s.name.clone(), Provider::Claude)))
+            .chain(self.codex_dirs.iter().map(|d| (d.clone(), folder_label(d, true), Provider::Codex)));
+        let mut out: Vec<BoardAccount> = Vec::new();
+        for (key, label, provider) in raw {
+            let mut l = label.clone();
+            let mut n = 2;
+            while out.iter().any(|a| a.label == l) {
+                let suffix = n.to_string();
+                let base: String = label.chars().take(LABEL_MAX - suffix.len()).collect();
+                l = base + &suffix;
+                n += 1;
+            }
+            out.push(BoardAccount { key, label: l, provider });
+        }
+        out
+    }
+
     /// The palette the device gets (`th`): for System (Dark or Light) and
     /// Solarized (its Dark or Light), the one the OS's `appearance` picks;
     /// the chosen preset's; or the custom colours.
@@ -711,6 +757,7 @@ impl Settings {
                 v
             },
             codex_default: None,
+            remotes: parse_remotes(cfg, paths),
             poll_interval,
             poll_interval_explicit: file_poll.is_some() || env_default.is_some(),
             heartbeat_interval,
@@ -825,6 +872,9 @@ impl Settings {
         if current.codex_dirs != self.codex_dirs {
             cfg.set("codex_dirs", &list(&self.codex_dirs));
         }
+        if current.remotes != self.remotes {
+            write_remotes(cfg, &current.remotes, &self.remotes, paths);
+        }
         if current.poll_interval != self.poll_interval {
             cfg.set("poll_interval", &self.poll_interval.to_string());
         }
@@ -916,9 +966,137 @@ impl Settings {
     }
 }
 
-/// A comma list of folders, `~` expanded, blanks dropped.
+/// A comma list of folders, `~` expanded, blanks dropped. A remote
+/// account's key (`ssh://…`) is no folder: remote servers come from
+/// `remotes` alone.
 pub fn parse_dir_list(raw: &str, paths: &Paths) -> Vec<PathBuf> {
-    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| paths.expand_tilde(s)).collect()
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with(crate::remote::SCHEME))
+        .map(|s| paths.expand_tilde(s))
+        .collect()
+}
+
+/// `~/…` for a path under `home`, as the config file spells folders.
+fn home_relative(p: &Path, home: &Path) -> String {
+    match p.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Ok(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        Err(_) => p.to_string_lossy().into_owned(),
+    }
+}
+
+/// The key `remote_<name>_<field>`.
+pub fn remote_key(name: &str, field: &str) -> String {
+    format!("remote_{name}_{field}")
+}
+
+/// The fields of a server's keys, in the order they are written.
+pub const REMOTE_FIELDS: [&str; 6] = ["host", "port", "user", "key", "dir", "claude"];
+
+/// `remotes` and each listed server's keys ([`Settings::remotes`]).
+pub fn parse_remotes(cfg: &ConfigFile, paths: &Paths) -> Vec<RemoteServer> {
+    let mut out: Vec<RemoteServer> = Vec::new();
+    for name in cfg.get("remotes").unwrap_or("").split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !crate::remote::valid_name(name) || out.iter().any(|s| s.name == name) {
+            continue;
+        }
+        let get = |f: &str| cfg.get(&remote_key(name, f)).map(str::trim).filter(|v| !v.is_empty());
+        let (Some(host), Some(user)) = (get("host"), get("user")) else { continue };
+        let mut s = RemoteServer::new(name, host, user);
+        s.port = get("port").and_then(|p| p.parse().ok()).filter(|p| *p > 0).unwrap_or(crate::remote::DEFAULT_PORT);
+        s.key = get("key").map(|k| paths.expand_tilde(k));
+        if let Some(d) = get("dir") {
+            d.clone_into(&mut s.dir);
+        }
+        s.claude = get("claude").map(str::to_owned);
+        // A hand edit `ssh` would read as an option (a host starting with
+        // `-`), or anything else unusable, leaves the server out.
+        if let Err(e) = s.validate() {
+            log::warn!("remote server {name} left out: {e}");
+            continue;
+        }
+        out.push(s);
+    }
+    out
+}
+
+/// One server's keys as they should read (`None`: absent, the default).
+fn remote_values(s: &RemoteServer, paths: &Paths) -> [(&'static str, Option<String>); 6] {
+    [
+        ("host", Some(s.host.clone())),
+        ("port", (s.port != crate::remote::DEFAULT_PORT).then(|| s.port.to_string())),
+        ("user", Some(s.user.clone())),
+        ("key", s.key.as_deref().map(|k| home_relative(k, &paths.home))),
+        ("dir", (s.dir.trim() != crate::remote::DEFAULT_DIR).then(|| s.dir.trim().to_owned())),
+        ("claude", s.claude.clone()),
+    ]
+}
+
+/// Write the servers that changed: `remotes`, the keys of each server whose
+/// fields differ, and none of a removed server's.
+fn write_remotes(cfg: &mut ConfigFile, current: &[RemoteServer], wanted: &[RemoteServer], paths: &Paths) {
+    let names: Vec<&str> = wanted.iter().map(|s| s.name.as_str()).collect();
+    if current.iter().map(|s| s.name.as_str()).collect::<Vec<_>>() != names {
+        if names.is_empty() {
+            cfg.remove("remotes");
+        } else {
+            cfg.set("remotes", &names.join(", "));
+        }
+    }
+    for gone in current.iter().filter(|c| !names.contains(&c.name.as_str())) {
+        for f in REMOTE_FIELDS {
+            cfg.remove(&remote_key(&gone.name, f));
+        }
+    }
+    for s in wanted {
+        if current.iter().any(|c| c == s) {
+            continue;
+        }
+        for (f, v) in remote_values(s, paths) {
+            let k = remote_key(&s.name, f);
+            match v {
+                Some(v) if cfg.get(&k) != Some(v.as_str()) => cfg.set(&k, &v),
+                Some(_) => {}
+                None => cfg.remove(&k),
+            }
+        }
+    }
+}
+
+/// A board label ([`Settings::board_accounts`]): `[A-Za-z0-9._-]`, at most
+/// 8 characters. A Claude folder named `.claude` is `local`; another is its
+/// name without a leading `.` and a `claude-` prefix (`~/.claude-work` is
+/// `work`); a Codex home likewise with `codex-` (`~/.codex` is `codex`).
+pub fn folder_label(dir: &Path, codex: bool) -> String {
+    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !codex && name == ".claude" {
+        return "local".into();
+    }
+    let name = name.trim_start_matches('.');
+    let prefix = if codex { "codex-" } else { "claude-" };
+    let name = name.strip_prefix(prefix).filter(|n| !n.is_empty()).unwrap_or(name);
+    let clean: String =
+        name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).take(LABEL_MAX).collect();
+    if clean.is_empty() {
+        (if codex { "codex" } else { "claude" }).into()
+    } else {
+        clean
+    }
+}
+
+/// A board label's longest form.
+pub const LABEL_MAX: usize = 8;
+
+/// One account as the board lists it ([`Settings::board_accounts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardAccount {
+    /// The account's key.
+    pub key: PathBuf,
+    /// Its label on the board, unique among the accounts.
+    pub label: String,
+    /// Claude's or Codex's.
+    pub provider: crate::usage::Provider,
 }
 
 /// `config_dirs`: comma list, `~` expanded, blanks dropped; default `[~/.claude]`.
@@ -1465,5 +1643,108 @@ mod tests {
         assert_eq!(ConfigFile::load(&path).unwrap(), c);
         assert_eq!(ConfigFile::load(&dir.join("missing")).unwrap(), ConfigFile::default());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remotes_round_trip() {
+        let text = "# servers\nremotes = work, gpu, Bad, work, nohost\n\
+                    remote_work_host = 10.0.0.5\nremote_work_user = me\nremote_work_key = ~/.ssh/id_work\n\
+                    remote_gpu_host = gpu.example.com\nremote_gpu_port = 2222\nremote_gpu_user = root\n\
+                    remote_gpu_dir = ~/.claude-gpu\nremote_gpu_claude = /opt/claude/bin/claude\n\
+                    remote_nohost_user = x\n";
+        let s = settings(text);
+        assert_eq!(s.remotes.len(), 2, "a bad name, a repeat and a server with no host are left out");
+        let w = &s.remotes[0];
+        assert_eq!((w.name.as_str(), w.host.as_str(), w.port, w.user.as_str()), ("work", "10.0.0.5", 22, "me"));
+        assert_eq!(w.key.as_deref(), Some(Path::new("/home/u/.ssh/id_work")));
+        assert_eq!((w.dir.as_str(), w.claude.as_deref()), ("~/.claude", None));
+        let g = &s.remotes[1];
+        assert_eq!(
+            (g.port, g.dir.as_str(), g.claude.as_deref()),
+            (2222, "~/.claude-gpu", Some("/opt/claude/bin/claude"))
+        );
+        assert_eq!(
+            s.claude_accounts(),
+            vec![PathBuf::from("/home/u/.claude"), PathBuf::from("ssh://work"), PathBuf::from("ssh://gpu")]
+        );
+        assert_eq!(s.remote(Path::new("ssh://gpu")).map(|r| r.host.as_str()), Some("gpu.example.com"));
+        assert!(s.remote(Path::new("/home/u/.claude")).is_none());
+
+        // Unchanged: nothing written.
+        let mut cfg = ConfigFile::parse(text);
+        s.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.render(), text);
+
+        // Adding one writes its keys, defaults left out.
+        let mut cfg = ConfigFile::parse("clock = auto\n");
+        let mut s2 = settings("clock = auto\n");
+        let mut new = RemoteServer::new("lab", "lab.local", "me");
+        new.key = Some(PathBuf::from("/home/u/.ssh/id_lab"));
+        s2.remotes.push(new.clone());
+        s2.apply_to(&mut cfg, &paths());
+        assert_eq!(
+            cfg.render(),
+            "clock = auto\nremotes = lab\nremote_lab_host = lab.local\nremote_lab_user = me\nremote_lab_key = ~/.ssh/id_lab\n"
+        );
+        assert_eq!(settings(&cfg.render()).remotes, vec![new.clone()]);
+
+        // Editing one rewrites only what changed; a default goes.
+        let mut edited = new.clone();
+        edited.port = 2200;
+        edited.key = None;
+        let s3 = Settings { remotes: vec![edited.clone()], ..settings(&cfg.render()) };
+        s3.apply_to(&mut cfg, &paths());
+        assert_eq!(settings(&cfg.render()).remotes, vec![edited]);
+        assert_eq!(cfg.get("remote_lab_key"), None);
+        assert_eq!(cfg.get("remote_lab_port"), Some("2200"));
+
+        // Removing it removes its keys.
+        let s4 = Settings { remotes: Vec::new(), ..settings(&cfg.render()) };
+        s4.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.render(), "clock = auto\n");
+    }
+
+    #[test]
+    fn an_unusable_server_is_left_out() {
+        let s = settings("remotes = evil, ok\nremote_evil_host = -oProxyCommand=touch_x\nremote_evil_user = me\nremote_ok_host = h\nremote_ok_user = me\n");
+        assert_eq!(s.remotes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["ok"]);
+    }
+
+    #[test]
+    fn remote_keys_are_never_folders() {
+        let s = settings("config_dirs = ~/.claude, ssh://work\ncodex_dirs = ssh://gpu\n");
+        assert_eq!(s.config_dirs, vec![PathBuf::from("/home/u/.claude")]);
+        assert!(s.codex_dirs.is_empty());
+    }
+
+    #[test]
+    fn board_labels() {
+        let h = Path::new("/home/u");
+        assert_eq!(folder_label(&h.join(".claude"), false), "local");
+        assert_eq!(folder_label(&h.join(".claude-work"), false), "work");
+        assert_eq!(folder_label(&h.join("claude-personal-stuff"), false), "personal");
+        assert_eq!(folder_label(&h.join("My Claude!"), false), "MyClaude");
+        assert_eq!(folder_label(&h.join(".codex"), true), "codex");
+        assert_eq!(folder_label(&h.join(".codex-team"), true), "team");
+        assert_eq!(folder_label(&h.join(".claude-"), false), "claude-");
+        let s = settings(
+            "config_dirs = ~/.claude, ~/.claude-work, /srv/work\nremotes = work, local\n\
+             remote_work_host = h\nremote_work_user = u\nremote_local_host = h\nremote_local_user = u\n\
+             codex_dirs = ~/.codex, ~/x/.codex\n",
+        );
+        let labels: Vec<(String, String)> =
+            s.board_accounts().into_iter().map(|a| (a.key.to_string_lossy().into_owned(), a.label)).collect();
+        let want = [
+            ("/home/u/.claude", "local"),
+            ("/home/u/.claude-work", "work"),
+            ("/srv/work", "work2"),
+            ("ssh://work", "work3"),
+            ("ssh://local", "local2"),
+            ("/home/u/.codex", "codex"),
+            ("/home/u/x/.codex", "codex2"),
+        ];
+        assert_eq!(labels, want.map(|(k, l)| (k.to_owned(), l.to_owned())));
+        let long = settings("config_dirs = ~/.claude-longname1, ~/.claude-longname1x\n").board_accounts();
+        assert_eq!((long[0].label.as_str(), long[1].label.as_str()), ("longname", "longnam2"));
     }
 }

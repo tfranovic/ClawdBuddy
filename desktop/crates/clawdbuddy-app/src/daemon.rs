@@ -19,6 +19,7 @@ use clawdbuddy_core::engine::PollPlan;
 use clawdbuddy_core::events::EventTail;
 use clawdbuddy_core::platform::AppearanceWatch;
 use clawdbuddy_core::probe;
+use clawdbuddy_core::remote::{self, RemoteServer, SshContext};
 use clawdbuddy_core::usage;
 use clawdbuddy_core::{unix_now, Engine, EngineStatus, HostClock, Paths, Settings, WriteKind};
 use tokio::sync::{mpsc, watch};
@@ -79,6 +80,8 @@ pub struct Status {
     pub last_write_at: Option<i64>,
     /// `claude` CLI path in use (None = not found).
     pub claude: Option<PathBuf>,
+    /// Each remote server's inbox stream, in config order.
+    pub remotes: Vec<remote::LinkStatus>,
 }
 
 /// Handle held by the UI.
@@ -133,14 +136,29 @@ type CodexResults = (PollResults, CodexCache);
 type ConnectResult = Result<(DeviceLink, DeviceEvents), LinkError>;
 
 /// Read each account of a poll plan: the probe, `/usage`, or a reading known
-/// without a call. The probe runs from `cwd` (the state dir).
-fn poll_all(claude: Option<PathBuf>, plan: PollPlan, home: PathBuf, cwd: PathBuf) -> PollResults {
+/// without a call. The probe runs from `cwd` (the state dir). A remote
+/// server's account (`servers`) is read over SSH; the plan lists those after
+/// the local folders.
+fn poll_all(
+    claude: Option<PathBuf>,
+    plan: PollPlan,
+    home: PathBuf,
+    cwd: PathBuf,
+    servers: Vec<RemoteServer>,
+    ssh: SshContext,
+) -> PollResults {
     let now = chrono::Utc::now();
     plan.accounts
         .into_iter()
         .zip(plan.plans)
         .map(|(d, p)| {
-            let r = probe::poll(claude.as_deref(), &d, &home, &cwd, &p, now);
+            let r = match remote::name_of(&d).and_then(|n| servers.iter().find(|s| s.name == n)) {
+                Some(s) => remote::poll(s, &ssh, &remote::SystemRunner, &p, chrono::Utc::now()),
+                None if remote::is_remote(&d) => {
+                    Err::<usage::UsageReading, _>(usage::UsageError::Spawn("no such server".into())).into()
+                }
+                None => probe::poll(claude.as_deref(), &d, &home, &cwd, &p, now),
+            };
             (d, r)
         })
         .collect()
@@ -170,6 +188,14 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
             settings.codex_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")
         );
     }
+    if !settings.remotes.is_empty() {
+        log::info!(
+            "remote servers: {}",
+            settings.remotes.iter().map(|s| format!("{} ({})", s.name, s.destination())).collect::<Vec<_>>().join(", ")
+        );
+    }
+    let ssh = SshContext::new(&paths);
+    let mut streams = crate::remotes::Streams::new();
     let mut engine = Engine::new(settings);
     // Blocks the usage endpoint set survive restarts (a call during one
     // lengthens it).
@@ -270,15 +296,21 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
             shown_appearance = Some(a);
             engine.set_appearance(a);
         }
+        // The remote servers' hooks land in the state dir first, so this
+        // tick's reads see them.
+        streams.sync(&engine.settings().remotes, &ssh);
+        streams.drain(&paths.state_dir, now);
         for ev in tail.poll() {
             log::debug!("hook {:?} {}", ev.kind, ev.session);
             engine.on_hook_event(&ev, now);
         }
         engine.set_hooks_installed(tail.exists());
         engine.set_last_tool(clawdbuddy_core::attention::read_last_tool_with(&paths.state_dir, |s| team.project_of(s)));
+        let mut running = clawdbuddy_core::sessions::read_all(&engine.settings().config_dirs);
+        running.extend(streams.running());
         let beside = clawdbuddy_core::team::Beside {
             status: clawdbuddy_core::statusline::read_all(&paths.state_dir, now),
-            running: clawdbuddy_core::sessions::read_all(&engine.settings().config_dirs),
+            running,
         };
         if engine.on_status_usage(now, &beside.status) {
             log::debug!("usage from a session's status line");
@@ -355,7 +387,8 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
                     plan.accounts.iter().zip(&plan.plans).collect::<Vec<_>>()
                 );
                 let (c, home, cwd) = (claude.clone(), paths.home.clone(), paths.state_dir.clone());
-                polling = Some(tokio::task::spawn_blocking(move || poll_all(c, plan, home, cwd)));
+                let (servers, ssh) = (engine.settings().remotes.clone(), ssh.clone());
+                polling = Some(tokio::task::spawn_blocking(move || poll_all(c, plan, home, cwd, servers, ssh)));
             }
         }
         if codex_polling.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -491,6 +524,7 @@ pub async fn run(paths: Paths, mut commands: mpsc::UnboundedReceiver<Command>, s
             engine: engine.status(now),
             last_write_at,
             claude: claude.clone(),
+            remotes: streams.status(&engine.settings().remotes),
         });
     }
 }
@@ -527,13 +561,20 @@ pub fn once(paths: &Paths) -> i32 {
         println!("{}: {paused}", d.display());
     }
     // Nothing is known yet, so the idle source for every account (no message).
-    let accounts: Vec<PathBuf> = settings.config_dirs.iter().filter(|d| !blocked.contains_key(*d)).cloned().collect();
+    let accounts: Vec<PathBuf> = settings.claude_accounts().into_iter().filter(|d| !blocked.contains_key(d)).collect();
     let plan = PollPlan {
         reason: clawdbuddy_core::cadence::PollReason::Startup,
         plans: vec![probe::Plan::Usage; accounts.len()],
         accounts,
     };
-    let results = poll_all(claude, plan, paths.home.clone(), paths.state_dir.clone());
+    let results = poll_all(
+        claude,
+        plan,
+        paths.home.clone(),
+        paths.state_dir.clone(),
+        settings.remotes.clone(),
+        SshContext::new(paths),
+    );
     let codex_dirs: Vec<PathBuf> = settings.codex_dirs.iter().filter(|d| !blocked.contains_key(*d)).cloned().collect();
     let (codex_results, _) = poll_codex(codex_dirs, CodexCache::default());
     let mut ok = false;

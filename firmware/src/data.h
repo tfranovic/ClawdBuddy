@@ -2,6 +2,22 @@
 #include <stdint.h>
 #include "theme_palette.h"
 
+// `ac`: every account's limits, when the app watches two or more (accounts.h).
+#define ACCT_MAX   4     // entries in `ac`, at most
+#define ACCT_LABEL 9     // a label's 1-8 characters and the NUL
+#define ACCT_DESKS 12    // `ta`: one per desk in `tm` (TEAM_MAX)
+
+struct AcctEntry {
+    char    kind;               // 'p' 5-hour + week, 'w' week only, 'e' spend-capped
+    char    prov;               // 'a' Claude, 'o' Codex
+    char    label[ACCT_LABEL];  // "work"
+    bool    known;              // false: no reading yet (`?` numbers)
+    int16_t s;                  // % (spend % for 'e'); -1 unknown or not started
+    int32_t sr;                 // minutes to the reset; -1 unknown or not started
+    int16_t w;                  // weekly %; -1 unknown (always for 'e')
+    int32_t wr;                 // minutes to the weekly reset; -1 unknown
+};
+
 // Plain data, no Arduino types, so payload parsing and the signal logic can be
 // unit-tested on the host (test/test_signals).
 
@@ -71,6 +87,12 @@ struct UsageData {
     uint32_t theme[TH_COUNT];// `th` the palette, 0xRRGGBB per token (theme_palette.h)
     bool     has_fable_color;// `fc` present and well-formed
     uint32_t fable_color;    // `fc` the Fable overlay's colour, 0xRRGGBB (fable.h)
+    int8_t   ac_count;       // `ac` entries; 0 = absent or malformed: one account, as before
+    int8_t   ai;             // `ai` the entry the classic fields describe (0 without `ac`)
+    AcctEntry ac[ACCT_MAX];  // `ac`, in the app's stable order
+    bool     has_ta;         // `ta` present (only ever with `ac`)
+    int8_t   ta_n;           // `ta` desks
+    int8_t   ta[ACCT_DESKS]; // `ta` each desk's account, an index into ac; -1 = `ai`'s
     bool ok;                 // data parse succeeded
     bool valid;              // false until first successful parse
 };

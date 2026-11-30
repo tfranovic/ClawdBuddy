@@ -19,6 +19,41 @@ bool pet_stats_usage(PetStats* s, float pct, bool real, bool kind_changed, uint8
     return pet_stats_level(s) > before;
 }
 
+void pet_feed_clear(PetAcctFeed* f) { memset(f, 0, sizeof(*f)); }
+
+bool pet_stats_accounts(PetStats* s, PetAcctFeed* f, const AcctEntry* ac, int n) {
+    s->have_pct = false;
+    const uint16_t before = pet_stats_level(s);
+    PetAcctFeed next;
+    pet_feed_clear(&next);
+    int k = 0;
+    for (int i = 0; i < n && i < ACCT_MAX; i++) {
+        const AcctEntry* e = &ac[i];
+        if (e->prov != 'a') continue;
+        const int pct = e->known ? (e->kind == 'w' ? e->w : e->s) : -1;
+        const PetAcctSlot* old = NULL;
+        for (int j = 0; j < ACCT_MAX; j++)
+            if (f->slot[j].label[0] && strcmp(f->slot[j].label, e->label) == 0) old = &f->slot[j];
+        PetAcctSlot* now = &next.slot[k++];
+        memcpy(now->label, e->label, ACCT_LABEL);
+        now->kind = e->kind;
+        const bool same = old && old->kind == e->kind && old->have;
+        if (pct < 0) {                     // unknown: the old baseline stands
+            if (same) { now->have = true; now->last = old->last; }
+            continue;
+        }
+        if (same && pct > old->last) {
+            int rise = pct - old->last;
+            if (rise > 100) rise = 100;
+            s->points_x100 += (uint32_t)rise * 100u * (e->kind == 'w' ? PET_WEEK_WEIGHT : 1);
+        }
+        now->have = true;
+        now->last = (int16_t)pct;
+    }
+    *f = next;
+    return pet_stats_level(s) > before;
+}
+
 void pet_stats_answered(PetStats* s, uint32_t seconds) {
     if (s->answered < UINT16_MAX) s->answered++;
     s->velocity[s->vel_idx] = (uint16_t)(seconds > 65535u ? 65535u : seconds);

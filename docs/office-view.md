@@ -101,6 +101,18 @@ and the bottom line are text labels over it (`pet/team_view.cpp`).
   the last hour): six to an office with the desks skin, four with cubicles. Twelve
   sessions is what fits one Bluetooth write (two offices of desks, three of
   cubicles); with more than six, names are cut to 8 characters.
+- **More than one account** (`ta`, sent with `ac`): each account's sessions,
+  in the app's order, fill offices of their own (six desks or four cubicles
+  to an office), the offices in the order of the accounts in `ac`; an
+  account with no sessions has none, and a desk whose account is `-` sits
+  with `ai`'s. Twelve sessions is still the most in all. The rule is
+  `team_group` in `team_core.cpp`; a change of skin seats everyone again by
+  it. The bottom line then gives that account's usage from its `ac` entry
+  (the usual fields for `ai`'s account) and starts with its name, counting
+  its own offices and sessions: `work - 2 sessions,  1 sub-agent`, or
+  `work - Office 1 of 2:  7 sessions` (no sub-agents: they don't fit beside
+  the name). Without `ta` the offices are as below. The one picture and
+  room copy serve every office.
 - The skin comes in the `tv` field (1 desks, 2 cubicles; `team_skin` in the
   app's config). In the cubicle skin a plus of partitions makes four
   cubicles, with a gap either side of its centre where people walk. Each
@@ -144,6 +156,9 @@ SIM_FAST=1 SIM_SCENARIO=sim/team-cubicles.jsonl SIM_TAPS="3000@440,300" .pio/bui
 SIM_FAST=1 SIM_SCENARIO=sim/team-states.jsonl SIM_TAPS="3000@440,300;10000@80,170" .pio/build/sim/program
 SIM_FAST=1 SIM_SCENARIO=sim/team-two-offices.jsonl \
   SIM_TAPS="3000@440,300;16000@440,100;40000@40,100" .pio/build/sim/program
+# Four accounts: their limits pages, then local's office and work's.
+SIM_SCENARIO=sim/accounts.jsonl \
+  SIM_TAPS="4000@440,300;6000@440,300;8000@440,300;10000@440,300;12000@440,300" .pio/build/sim/program
 ```
 
 A scenario is one JSON payload per line, with a `hold_ms`; edit the `tm`

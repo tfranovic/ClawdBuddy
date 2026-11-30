@@ -11,6 +11,7 @@
 
 static PetStats  stats;
 static PetEnergy energy;
+static PetAcctFeed acct_feed;          // each account's baseline, while `ac` comes
 static bool      level_up = false;
 static bool      usage_full = false;
 // What the app last said (`ps`); -1 = nothing, the board's own rules.
@@ -94,7 +95,16 @@ void pet_on_payload(const UsageData* d, const SignalsUpdate* sig) {
     // No 5-hour limit: the main meter is the week, whose rises weigh more.
     const uint8_t weight = d->weekly_only && !d->enterprise ? PET_WEEK_WEIGHT : 1;
     const uint8_t fed = pet_stats_fed(&stats);
-    if (pet_stats_usage(&stats, d->session_pct, !sig->replay, sig->meter_kind_changed, weight)) {
+    // More than one account: every Claude account's rises feed it, and the
+    // classic fields (one of them) aren't counted again.
+    bool gained;
+    if (d->ac_count > 0) {
+        gained = pet_stats_accounts(&stats, &acct_feed, d->ac, d->ac_count);
+    } else {
+        pet_feed_clear(&acct_feed);
+        gained = pet_stats_usage(&stats, d->session_pct, !sig->replay, sig->meter_kind_changed, weight);
+    }
+    if (gained) {
         level_up = true;
         save();
     } else if (pet_stats_fed(&stats) != fed) {

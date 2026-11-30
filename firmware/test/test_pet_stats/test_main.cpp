@@ -2,6 +2,7 @@
 // alerts are answered, energy from naps).
 //   pio test -d firmware -e native -f test_pet_stats
 #include <unity.h>
+#include <string.h>
 #include "pet/pet_stats_core.h"
 
 void setUp(void) {}
@@ -144,8 +145,85 @@ static void test_nap_adds_up(void) {
     TEST_ASSERT_EQUAL_UINT32(345, s.nap_seconds);
 }
 
+// More than one account: each Claude account's rises, tracked by label.
+static void entry(AcctEntry* e, char kind, char prov, const char* label, int s, int w) {
+    memset(e, 0, sizeof(*e));
+    e->kind = kind;
+    e->prov = prov;
+    strcpy(e->label, label);
+    e->known = s >= -1;
+    e->s = (int16_t)(s < -1 ? -1 : s);
+    e->w = (int16_t)w;
+    e->sr = e->wr = -1;
+}
+
+static void test_every_claude_account_feeds(void) {
+    PetStats s = fresh();
+    PetAcctFeed f;
+    pet_feed_clear(&f);
+    AcctEntry ac[ACCT_MAX];
+    entry(&ac[0], 'p', 'a', "local", 10, 5);
+    entry(&ac[1], 'w', 'a', "work", 0, 40);
+    entry(&ac[2], 'p', 'o', "codex", 10, 10);
+    TEST_ASSERT_FALSE(pet_stats_accounts(&s, &f, ac, 3));       // baselines
+    TEST_ASSERT_EQUAL_UINT32(0, s.points_x100);
+
+    entry(&ac[0], 'p', 'a', "local", 15, 5);                     // +5
+    entry(&ac[1], 'w', 'a', "work", 0, 42);                      // +2 of a week: x5
+    entry(&ac[2], 'p', 'o', "codex", 90, 90);                    // Codex never feeds
+    pet_stats_accounts(&s, &f, ac, 3);
+    TEST_ASSERT_EQUAL_UINT32(1500, s.points_x100);
+
+    // A drop is a reset: a new baseline. Unknown keeps the old one.
+    entry(&ac[0], 'p', 'a', "local", 2, 5);
+    entry(&ac[1], 'w', 'a', "work", -2, -1);
+    pet_stats_accounts(&s, &f, ac, 3);
+    TEST_ASSERT_EQUAL_UINT32(1500, s.points_x100);
+    entry(&ac[0], 'p', 'a', "local", 4, 5);                      // +2
+    entry(&ac[1], 'w', 'a', "work", 0, 43);                      // +1 from 42: x5
+    pet_stats_accounts(&s, &f, ac, 3);
+    TEST_ASSERT_EQUAL_UINT32(1500 + 200 + 500, s.points_x100);
+
+    // Order doesn't matter (labels do); a new label or a change of kind is
+    // a baseline.
+    entry(&ac[0], 'p', 'a', "work", 50, 50);                     // was 'w'
+    entry(&ac[1], 'p', 'a', "local", 9, 5);                      // +5
+    entry(&ac[2], 'e', 'a', "team", 30, -1);                     // new
+    pet_stats_accounts(&s, &f, ac, 3);
+    TEST_ASSERT_EQUAL_UINT32(2700, s.points_x100);
+    entry(&ac[0], 'p', 'a', "work", 51, 50);                     // +1
+    entry(&ac[2], 'e', 'a', "team", 33, -1);                     // +3
+    pet_stats_accounts(&s, &f, ac, 3);
+    TEST_ASSERT_EQUAL_UINT32(3100, s.points_x100);
+}
+
+static void test_accounts_forget_the_classic_baseline(void) {
+    PetStats s = fresh();
+    PetAcctFeed f;
+    pet_feed_clear(&f);
+    pet_stats_usage(&s, 10.0f, true, false);
+    AcctEntry ac[1];
+    entry(&ac[0], 'p', 'a', "local", 50, 5);
+    pet_stats_accounts(&s, &f, ac, 1);
+    // `ac` stopped: the classic meter starts from a fresh baseline, so the
+    // rise while `ac` came (10 -> 60) isn't eaten twice.
+    pet_stats_usage(&s, 60.0f, true, false);
+    TEST_ASSERT_EQUAL_UINT32(0, s.points_x100);
+    // A level gained through the accounts is reported.
+    PetStats t = fresh();
+    pet_feed_clear(&f);
+    t.points_x100 = PET_POINTS_PER_LEVEL * 100u - 100u;
+    entry(&ac[0], 'p', 'a', "local", 10, 5);
+    TEST_ASSERT_FALSE(pet_stats_accounts(&t, &f, ac, 1));
+    entry(&ac[0], 'p', 'a', "local", 12, 5);
+    TEST_ASSERT_TRUE(pet_stats_accounts(&t, &f, ac, 1));
+    TEST_ASSERT_EQUAL(1, pet_stats_level(&t));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_every_claude_account_feeds);
+    RUN_TEST(test_accounts_forget_the_classic_baseline);
     RUN_TEST(test_first_reading_is_a_baseline);
     RUN_TEST(test_rises_are_eaten);
     RUN_TEST(test_replays_resets_and_kind_changes_feed_nothing);

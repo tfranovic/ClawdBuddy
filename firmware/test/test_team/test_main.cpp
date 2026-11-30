@@ -344,8 +344,100 @@ static void test_a_shut_office_draws_nobody(void) {
     team_set_cache(NULL);
 }
 
+// `ta`: each account's sessions fill offices of their own.
+static void seta(const char* tm, const int8_t* acct) {
+    TeamDeskIn in[TEAM_MAX];
+    const int n = team_parse(tm, in, TEAM_MAX);
+    for (int k = 0; k < n; k++) in[k].acct = acct[k];
+    team_set(in, n);
+}
+
+static void test_group_rule(void) {
+    uint8_t slot[TEAM_MAX];
+    int8_t oa[TEAM_MAX], on[TEAM_MAX];
+    // No accounts: the plain order.
+    const int8_t none[7] = { -1, -1, -1, -1, -1, -1, -1 };
+    TEST_ASSERT_EQUAL(2, team_group(none, 7, 6, slot, oa, on, TEAM_MAX));
+    TEST_ASSERT_EQUAL(6, slot[6]);
+    TEST_ASSERT_EQUAL(-1, oa[1]);
+    TEST_ASSERT_EQUAL(1, team_group(none, 0, 6, slot, oa, on, TEAM_MAX));
+    // Account 1's, account 0's, mixed: 0's first, each from a fresh office.
+    const int8_t two[5] = { 1, 0, 0, 1, 0 };
+    TEST_ASSERT_EQUAL(2, team_group(two, 5, 6, slot, oa, on, TEAM_MAX));
+    TEST_ASSERT_EQUAL(6, slot[0]);
+    TEST_ASSERT_EQUAL(0, slot[1]);
+    TEST_ASSERT_EQUAL(1, slot[2]);
+    TEST_ASSERT_EQUAL(7, slot[3]);
+    TEST_ASSERT_EQUAL(2, slot[4]);
+    TEST_ASSERT_EQUAL(0, oa[0]);
+    TEST_ASSERT_EQUAL(1, oa[1]);
+    // Four to a cubicle office: account 0 has two offices, account 2 one,
+    // account 1 none.
+    const int8_t cub[7] = { 0, 0, 2, 0, 0, 0, 2 };
+    TEST_ASSERT_EQUAL(3, team_group(cub, 7, 4, slot, oa, on, TEAM_MAX));
+    TEST_ASSERT_EQUAL(0, slot[0]);
+    TEST_ASSERT_EQUAL(4, slot[5]);                    // account 0's fifth: its second office
+    TEST_ASSERT_EQUAL(8, slot[2]);
+    TEST_ASSERT_EQUAL(9, slot[6]);
+    TEST_ASSERT_EQUAL(0, oa[0]); TEST_ASSERT_EQUAL(0, on[0]);
+    TEST_ASSERT_EQUAL(0, oa[1]); TEST_ASSERT_EQUAL(1, on[1]);
+    TEST_ASSERT_EQUAL(2, oa[2]); TEST_ASSERT_EQUAL(0, on[2]);
+}
+
+static void test_offices_by_account(void) {
+    const int8_t acct[5] = { 0, 1, 0, 1, 0 };
+    seta("01w10a|02w20b|03q00c|04w00d|05w00e", acct);
+    team_snap();
+    TEST_ASSERT_EQUAL(2, team_offices());
+    TEST_ASSERT_EQUAL(0, team_desk_of(0x01));
+    TEST_ASSERT_EQUAL(1, team_desk_of(0x03));
+    TEST_ASSERT_EQUAL(2, team_desk_of(0x05));
+    TEST_ASSERT_EQUAL(6, team_desk_of(0x02));
+    TEST_ASSERT_EQUAL(7, team_desk_of(0x04));
+    TEST_ASSERT_EQUAL(0, team_office_account(0));
+    TEST_ASSERT_EQUAL(1, team_office_account(1));
+    TEST_ASSERT_EQUAL(1, team_account_offices(1));
+    TEST_ASSERT_EQUAL(0, team_account_offices(2));
+    int g = 0;
+    TEST_ASSERT_EQUAL(2, team_account_sessions(1, &g));
+    TEST_ASSERT_EQUAL(2, g);
+    TEST_ASSERT_EQUAL(3, team_account_sessions(0, &g));
+    TEST_ASSERT_EQUAL(1, g);
+    TEST_ASSERT_EQUAL(0, team_office_waiting());       // c is account 0's
+    TeamDeskInfo d;
+    team_desk_info(1, 1, &d);
+    TEST_ASSERT_TRUE(d.live);
+    TEST_ASSERT_EQUAL_UINT8(0x04, d.id);
+
+    // Cubicles: four to an office, so account 0 still fits one.
+    team_set_skin(TEAM_SKIN_CUBICLES);
+    team_snap();
+    TEST_ASSERT_EQUAL(2, team_offices());
+    TEST_ASSERT_EQUAL(4, team_desk_of(0x02));
+    team_set_skin(TEAM_SKIN_DESKS);
+    team_snap();
+    TEST_ASSERT_EQUAL(6, team_desk_of(0x02));
+
+    // A session changing account walks to the other office.
+    const int8_t moved[5] = { 0, 1, 1, 1, 0 };
+    seta("01w10a|02w20b|03q00c|04w00d|05w00e", moved);
+    TEST_ASSERT_EQUAL(8, team_desk_of(0x04));
+    TEST_ASSERT_EQUAL(TEAM_MOVE_OUT, team_lead_phase(team_desk_of(0x03)));
+    run(30000);
+    TEST_ASSERT_EQUAL(TEAM_SEAT, team_lead_phase(team_desk_of(0x03)));
+    TEST_ASSERT_EQUAL(1, team_office_waiting());
+
+    // Without `ta` again: the plain order.
+    set("01w10a|02w20b|03q00c|04w00d|05w00e");
+    TEST_ASSERT_EQUAL(1, team_offices());
+    TEST_ASSERT_EQUAL(1, team_desk_of(0x02));
+    TEST_ASSERT_EQUAL(-1, team_office_account(0));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
+    RUN_TEST(test_group_rule);
+    RUN_TEST(test_offices_by_account);
     RUN_TEST(test_parse);
     RUN_TEST(test_a_session_walks_in_and_sits);
     RUN_TEST(test_thinking_goes_to_the_board_and_back);

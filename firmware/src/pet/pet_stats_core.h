@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "../data.h"
 
 // The pet's stats, as pure rules (no Arduino, no storage) so they are
 // unit-tested on the host (test/test_pet_stats). Ported from
@@ -46,6 +47,24 @@ void pet_stats_clear(PetStats* s);
 // `weight` multiplies the rise (PET_WEEK_WEIGHT for a weekly meter, else 1).
 // True when this reading took the pet up a level.
 bool pet_stats_usage(PetStats* s, float pct, bool real, bool kind_changed, uint8_t weight = 1);
+
+// More than one account (`ac`): every Claude account's main meter feeds the
+// pet, each followed by its label. A label seen for the first time, a change
+// of kind, a drop or an unknown reading feeds nothing (the first three are a
+// new baseline; an unknown one keeps the old). Codex accounts never feed.
+// While `ac` comes, the classic meter's baseline is forgotten, so the account
+// it showed isn't counted twice when `ac` stops; clear `f` then
+// (pet_feed_clear), so a later `ac` starts from fresh baselines too.
+struct PetAcctSlot {
+    char    label[ACCT_LABEL];   // "" = free
+    char    kind;
+    bool    have;                // `last` is a baseline
+    int16_t last;
+};
+struct PetAcctFeed { PetAcctSlot slot[ACCT_MAX]; };
+void pet_feed_clear(PetAcctFeed* f);
+// True when the pet gained a level.
+bool pet_stats_accounts(PetStats* s, PetAcctFeed* f, const AcctEntry* ac, int n);
 
 void pet_stats_answered(PetStats* s, uint32_t seconds);
 void pet_stats_ignored(PetStats* s);

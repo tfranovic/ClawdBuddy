@@ -93,6 +93,8 @@ typedef struct {
     char    mode;
     uint8_t subs_want, quiet;
     char    name[TEAM_NAME];
+    int8_t  acct;                  // its account (`ta`); -1 none, one office ring
+    uint8_t rank;                  // its place in the app's order
     int32_t think_ms;              // how long the state has been what it is
     Actor   lead;
     Actor   sub[TEAM_SEATS];
@@ -115,6 +117,12 @@ static bool     dark = false;
 static uint16_t* cache = NULL;
 static int      cache_key = -1;
 static uint32_t style_seed = 0;
+// Sessions seated by account (team_group): which account each office is,
+// and which of that account's offices. Off: the plain order, as before.
+static bool     grouped = false;
+static int      n_offices = 1;
+static int8_t   office_acct[TEAM_MAX];
+static int8_t   office_nth[TEAM_MAX];
 
 static int per_office(void) { return skin == TEAM_SKIN_CUBICLES ? TEAM_CUBICLES : TEAM_DESKS; }
 
@@ -217,6 +225,7 @@ int team_parse(const char* tm, TeamDeskIn* out, int max) {
             d->ctx = -1;
             d->mode = '-';
             d->model = '-';
+            d->acct = -1;
         }
         if (!end) break;
         p = end + 1;
@@ -511,8 +520,66 @@ static void step_actor(Actor* a, int who, const Desk* d, uint32_t dt) {
 }
 
 // ──────────────── the offices ────────────────
+int team_group(const int8_t* acct, int n, int per, uint8_t* slot,
+               int8_t* o_acct, int8_t* o_nth, int max_offices) {
+    if (per < 1) per = 1;
+    bool any = false;
+    for (int k = 0; k < n; k++) any = any || acct[k] >= 0;
+    if (!any) {
+        for (int k = 0; k < n; k++) slot[k] = (uint8_t)k;
+        const int offices = n <= per ? 1 : (n + per - 1) / per;
+        for (int o = 0; o < offices && o < max_offices; o++) {
+            if (o_acct) o_acct[o] = -1;
+            if (o_nth) o_nth[o] = (int8_t)o;
+        }
+        return offices;
+    }
+    // Accounts in index order (-1 first, should one come); each one's
+    // sessions in the app's order, `per` to an office of their own.
+    int office = 0;
+    for (int a = -1; a < 10; a++) {
+        int pos = 0, nth = 0;
+        for (int k = 0; k < n; k++) {
+            if (acct[k] != a) continue;
+            if (pos == per) { pos = 0; nth++; office++; }
+            if (pos == 0 && office < max_offices) {
+                if (o_acct) o_acct[office] = (int8_t)a;
+                if (o_nth) o_nth[office] = (int8_t)nth;
+            }
+            slot[k] = (uint8_t)(office * per + pos++);
+        }
+        if (pos > 0) office++;
+    }
+    if (office == 0) {                     // nobody in: one empty office
+        if (o_acct && max_offices > 0) o_acct[0] = -1;
+        if (o_nth && max_offices > 0) o_nth[0] = 0;
+        office = 1;
+    }
+    return office;
+}
+
+// Seat the sessions that stay (by their rank and account) after a change
+// of skin: an account's offices hold a different number of desks.
+static void regroup(void) {
+    int8_t  acct[TEAM_MAX];
+    uint8_t slot[TEAM_MAX];
+    Desk*   by_rank[TEAM_MAX] = { 0 };
+    int n = 0;
+    for (int i = 0; i < TEAM_MAX; i++) {
+        Desk* d = &desks[i];
+        if (!d->used || d->closing || d->rank >= TEAM_MAX) continue;
+        by_rank[d->rank] = d;
+        if (d->rank + 1 > n) n = d->rank + 1;
+    }
+    for (int k = 0; k < n; k++) acct[k] = by_rank[k] ? by_rank[k]->acct : -1;
+    n_offices = team_group(acct, n, per_office(), slot, office_acct, office_nth, TEAM_MAX);
+    for (int k = 0; k < n; k++) if (by_rank[k]) by_rank[k]->slot = slot[k];
+}
+
 void team_reset(void) {
     memset(desks, 0, sizeof(desks));
+    grouped = false;
+    n_offices = 1;
     dark = false;
     stroke_n = 0;
     stroke_ms = 0;
@@ -562,8 +629,16 @@ void team_set(const TeamDeskIn* in, int n) {
         leave(&d->lead, d->slot);
         for (int s = 0; s < TEAM_SEATS; s++) leave(&d->sub[s], d->slot);
     }
-    // The k-th session sits at the k-th desk.
+    // The k-th session sits at the k-th desk; by account, the k-th of its
+    // account's sessions at the k-th desk of its account's offices.
+    int8_t  acct[TEAM_MAX];
+    uint8_t slot_of[TEAM_MAX];
+    for (int k = 0; k < n; k++) acct[k] = in[k].acct;
+    n_offices = team_group(acct, n, per_office(), slot_of, office_acct, office_nth, TEAM_MAX);
+    grouped = false;
+    for (int k = 0; k < n; k++) grouped = grouped || acct[k] >= 0;
     for (int k = 0; k < n; k++) {
+        const int slot = slot_of[k];
         Desk* d = by_id(in[k].id);
         if (!d) {
             d = free_desk();
@@ -572,11 +647,13 @@ void team_set(const TeamDeskIn* in, int n) {
             d->color = pick_color(in[k].id);
             d->used = true;
             d->id = in[k].id;
-            d->slot = (uint8_t)k;
+            d->slot = (uint8_t)slot;
             enter(&d->lead, d, -1);
-        } else if (d->slot != k) {
-            move_desk(d, k);
+        } else if (d->slot != slot) {
+            move_desk(d, slot);
         }
+        d->acct = acct[k];
+        d->rank = (uint8_t)k;
         if (d->state != in[k].state) d->think_ms = 0;
         d->state = in[k].state;
         d->ctx = in[k].ctx;
@@ -718,7 +795,10 @@ int team_per_office(void) { return per_office(); }
 void team_set_seed(uint32_t seed) { style_seed = seed; }
 // Desks are numbered through the offices, so a change of skin moves people
 // between them: call team_snap() after it.
-void team_set_skin(int s) { skin = s == TEAM_SKIN_CUBICLES ? TEAM_SKIN_CUBICLES : TEAM_SKIN_DESKS; }
+void team_set_skin(int s) {
+    skin = s == TEAM_SKIN_CUBICLES ? TEAM_SKIN_CUBICLES : TEAM_SKIN_DESKS;
+    if (grouped) regroup();
+}
 void team_set_time(long seconds) { wall_secs = seconds; }
 
 int team_sessions(void) {
@@ -727,6 +807,7 @@ int team_sessions(void) {
     return n;
 }
 int team_offices(void) {
+    if (grouped) return n_offices;
     const int n = team_sessions();
     const int per = per_office();
     return n <= per ? 1 : (n + per - 1) / per;
@@ -734,6 +815,29 @@ int team_offices(void) {
 int team_agents(void) {
     int n = 0;
     for (int i = 0; i < TEAM_MAX; i++) if (desks[i].used && !desks[i].closing) n += desks[i].subs_want;
+    return n;
+}
+int team_office_account(int office) {
+    return grouped && office >= 0 && office < n_offices ? office_acct[office] : -1;
+}
+int team_office_nth(int office) {
+    return grouped && office >= 0 && office < n_offices ? office_nth[office] : office;
+}
+int team_account_offices(int acct) {
+    if (!grouped) return team_offices();
+    int n = 0;
+    for (int o = 0; o < n_offices; o++) n += office_acct[o] == acct;
+    return n;
+}
+int team_account_sessions(int acct, int* agents) {
+    int n = 0, g = 0;
+    for (int i = 0; i < TEAM_MAX; i++) {
+        const Desk* d = &desks[i];
+        if (!d->used || d->closing || (grouped && d->acct != acct)) continue;
+        n++;
+        g += d->subs_want;
+    }
+    if (agents) *agents = g;
     return n;
 }
 TeamPhase team_lead_phase(int slot) {

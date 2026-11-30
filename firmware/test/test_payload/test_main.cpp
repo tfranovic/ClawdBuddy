@@ -264,6 +264,46 @@ static void test_fable_weekly(void) {
     TEST_ASSERT_EQUAL_INT(39, fable_overlay_w(70, 40, 111, fable_fill_w(111, 40)));
 }
 
+// `ac`, `ai`, `ta`: every account's limits, the shown one, each desk's.
+static void test_accounts(void) {
+    UsageData d;
+    TEST_ASSERT_TRUE(payload_parse("{\"s\":45}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(0, d.ac_count);          // absent: one account, as before
+    TEST_ASSERT_EQUAL_INT(0, d.ai);
+    TEST_ASSERT_FALSE(d.has_ta);
+
+    TEST_ASSERT_TRUE(payload_parse(
+        "{\"s\":45,\"ac\":\"palocal,45,120,28,4000|wawork,0,-1,61,2500|eoteam,?,?,?,?\",\"ai\":1,\"ta\":\"01-29\"}",
+        &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(3, d.ac_count);
+    TEST_ASSERT_EQUAL_INT(1, d.ai);
+    TEST_ASSERT_EQUAL_STRING("local", d.ac[0].label);
+    TEST_ASSERT_EQUAL_CHAR('w', d.ac[1].kind);
+    TEST_ASSERT_EQUAL_INT(61, d.ac[1].w);
+    TEST_ASSERT_EQUAL_INT(2500, d.ac[1].wr);
+    TEST_ASSERT_FALSE(d.ac[2].known);
+    TEST_ASSERT_TRUE(d.has_ta);
+    TEST_ASSERT_EQUAL_INT(5, d.ta_n);
+    TEST_ASSERT_EQUAL_INT(0, d.ta[0]);
+    TEST_ASSERT_EQUAL_INT(1, d.ta[1]);
+    TEST_ASSERT_EQUAL_INT(-1, d.ta[2]);             // `-`
+    TEST_ASSERT_EQUAL_INT(2, d.ta[3]);
+    TEST_ASSERT_EQUAL_INT(-1, d.ta[4]);             // past the entries
+    TEST_ASSERT_EQUAL_FLOAT(45, d.session_pct);     // the classic fields stand
+
+    // `ai` missing or out of range, or a bad entry: none of it is used.
+    TEST_ASSERT_TRUE(payload_parse("{\"ac\":\"palocal,1,2,3,4|pawork,1,2,3,4\"}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(0, d.ac_count);
+    TEST_ASSERT_TRUE(payload_parse("{\"ac\":\"palocal,1,2,3,4|pawork,1,2,3,4\",\"ai\":2,\"ta\":\"0\"}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(0, d.ac_count);
+    TEST_ASSERT_FALSE(d.has_ta);
+    TEST_ASSERT_TRUE(payload_parse("{\"ac\":\"palocal,1,2,3,4|xawork,1,2,3,4\",\"ai\":0}", &d, nullptr));
+    TEST_ASSERT_EQUAL_INT(0, d.ac_count);
+    // `ta` without `ac` is never read.
+    TEST_ASSERT_TRUE(payload_parse("{\"ta\":\"01\"}", &d, nullptr));
+    TEST_ASSERT_FALSE(d.has_ta);
+}
+
 static void test_long_strings_truncate(void) {
     UsageData d;
     TEST_ASSERT_TRUE(payload_parse("{\"st\":\"abcdefghijklmnopqrstuvwxyz\"}", &d, nullptr));
@@ -328,6 +368,7 @@ int main(void) {
     RUN_TEST(test_button_actions);
     RUN_TEST(test_theme);
     RUN_TEST(test_fable_weekly);
+    RUN_TEST(test_accounts);
     RUN_TEST(test_long_strings_truncate);
     return UNITY_END();
 }

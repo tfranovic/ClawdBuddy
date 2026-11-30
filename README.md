@@ -57,6 +57,12 @@ An optional pace marker shows how far into each window you are and turns a bar
 amber when usage is ahead of it. A clock sits in the top right corner when the
 app's clock setting is on.
 
+**More than one account.** When the app watches two or more accounts, each
+gets a page of meters, with the account's name in small grey letters left of
+the clock. The board shows the account whose usage rose last; a tap at the
+left or right side of the screen, under the pet, steps through the pages, and
+the board stays on the one you chose for a minute after your last tap.
+
 **Three rows under the meters:**
 
 1. A status word that changes while Claude works (`Pondering…`,
@@ -105,7 +111,7 @@ What moves its stats:
 
 | Stat | What moves it |
 | --- | --- |
-| **Level** and **fed** | Rises in the main usage meter. With a 5-hour limit: ten fed pips and one level per five full sessions. On an account with no 5-hour limit: a fed pip per 10 % of the week, a level per full week. |
+| **Level** and **fed** | Rises in the main usage meter. With a 5-hour limit: ten fed pips and one level per five full sessions. On an account with no 5-hour limit: a fed pip per 10 % of the week, a level per full week. With more than one account, every Claude account's rises count; Codex accounts' don't. |
 | **Mood** | How well you keep your sessions unblocked. A session is held up by you while a question or a permission prompt is up, and for 15 minutes after its turn ends if nobody picks it up. The mood follows the share of your sessions held up, over about the last quarter hour: nearly none is the top mood, close to half or more the bottom. Time away from the computer (macOS) is not counted. |
 | **Energy** | How much context the fullest session has left: five pips under 20 % used, one from 75 %, none from 90 %. It comes back when that session compacts or ends. Needs ClawdBuddy's status line; without it, energy is 3 of 5 at start-up, full after a rest on the screensaver, one less every 2 hours awake. |
 
@@ -212,6 +218,11 @@ characters.
 orange when a limit is used up) and, on the right, the sessions and
 sub-agents in, or the alert.
 
+**More than one account.** Each account's sessions get offices of their own,
+in the order of the accounts' pages; an account with no sessions has none.
+The bottom line then shows that account's usage and starts with its name:
+`work - 2 sessions,  1 sub-agent`, or `work - Office 1 of 2:  7 sessions`.
+
 **No connection.** When the board loses the computer, or hears nothing for a
 minute and a half, the office is shut: lights off, nobody in, and the bottom
 line says so. It opens again as it was when the connection is back.
@@ -251,7 +262,7 @@ from then.
 | Where | Tap | Result |
 | --- | --- | --- |
 | Pet view | The pet or its stats | The large pet with its stats |
-| Pet view, office view on | Left or right third of the screen | The next or previous view |
+| Pet view, office view on or more than one account | Left or right third of the screen, under the pet | The next or previous view |
 | Large pet | Left or right third | Previous or next species |
 | Large pet | Middle | Back to the meters |
 | Office view | A desk | That session's card; any tap closes it |
@@ -261,8 +272,9 @@ from then.
 
 On the office view a tap on a desk is that desk's, so to switch views tap a
 side of the screen away from the desks: the wall along the top always works.
-The views form a ring: the pet view, then each office in turn. With the office view off, a tap anywhere on the pet view raises
-the large pet.
+The views form a ring: the pet view (a page for each account, when there is
+more than one), then each office in turn. With the office view off and one
+account, a tap anywhere on the pet view raises the large pet.
 
 The board's BOOT button sends a key to your computer (Space by default); the
 app's Device page changes what it sends.
@@ -447,6 +459,11 @@ SIM_FAST=1 SIM_SCENARIO=sim/team-cubicles.jsonl SIM_TAPS="3000@440,300" .pio/bui
 # Two offices, and desks closing up.
 SIM_FAST=1 SIM_SCENARIO=sim/team-two-offices.jsonl \
   SIM_TAPS="3000@440,300;16000@440,100;40000@40,100" .pio/build/sim/program
+
+# Four accounts: a page of meters each, then each account's office.
+SIM_SCENARIO=sim/accounts.jsonl \
+  SIM_TAPS="4000@440,300;6000@440,300;8000@440,300;10000@440,300;12000@440,300" \
+  .pio/build/sim/program
 ```
 
 Click in the window to tap; `esc` quits.

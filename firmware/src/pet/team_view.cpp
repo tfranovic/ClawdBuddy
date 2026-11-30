@@ -3,6 +3,7 @@
 #include "team_core.h"
 #include "../ui.h"
 #include "../ble.h"
+#include "../accounts.h"
 #include <esp_heap_caps.h>
 #include <Arduino.h>
 #include <stdio.h>
@@ -41,6 +42,11 @@ static int            office_before = -1;   // where to go back to when the aler
 static int            link_state = 2;             // 0 not connected, 1 no fresh data, 2 live
 static char           usage[40];
 static bool           usage_hot = false;    // a limit is used up
+// More than one account (`ac`): each one's name and usage for its offices.
+static int            n_accts = 0;
+static char           acct_label[ACCT_MAX][ACCT_LABEL];
+static char           acct_usage[ACCT_MAX][40];
+static bool           acct_hot[ACCT_MAX];
 static int            card_id = -1;         // the desk whose card is up
 static uint32_t       card_asked_ms = 0;
 static uint32_t       spent_us = 0, frames = 0;
@@ -83,10 +89,26 @@ static void labels(void) {
         else snprintf(buf, sizeof(buf), "%s", d.name);
         set_text(lbl_name[i], buf, state_color(d.state));
     }
-    set_text(lbl_usage, shut ? "" : usage, usage_hot ? COL_ALERT : COL_DIM);
+    // An account's office: that account's usage and name, its own count of
+    // offices and sessions.
+    const int a = team_office_account(office);
+    const bool own = a >= 0 && a < n_accts;
+    set_text(lbl_usage, shut ? "" : own ? acct_usage[a] : usage,
+             (own ? acct_hot[a] : usage_hot) ? COL_ALERT : COL_DIM);
     if (link_state == 0) { set_text(lbl_bar, "Not connected", COL_DIM); return; }
     if (link_state == 1) { set_text(lbl_bar, "No word from the computer", COL_DIM); return; }
     if (alert[0]) { set_text(lbl_bar, alert, COL_ALERT); return; }
+    if (own) {
+        int g = 0;
+        const int s = team_account_sessions(a, &g), n = team_account_offices(a);
+        const char* who = acct_label[a];
+        // With its name in, the sub-agents don't fit beside the office count.
+        if (n > 1) snprintf(buf, sizeof(buf), "%s - Office %d of %d:  %d sessions", who,
+                            team_office_nth(office) + 1, n, s);
+        else snprintf(buf, sizeof(buf), "%s - %d session%s,  %d sub-agent%s", who, s, s == 1 ? "" : "s", g, g == 1 ? "" : "s");
+        set_text(lbl_bar, buf, COL_DIM);
+        return;
+    }
     const int s = team_sessions(), g = team_agents(), n = team_offices();
     if (s == 0) snprintf(buf, sizeof(buf), "Nobody in yet");
     else if (n > 1) snprintf(buf, sizeof(buf), "Office %d of %d:  %d sessions,  %d sub-agent%s", office + 1, n, s, g, g == 1 ? "" : "s");
@@ -276,24 +298,43 @@ void team_view_link(int state) {
     else team_snap();
 }
 
-// The plan's usage for the strip: the office hides the meters.
-static void usage_text(const UsageData* d) {
+// The plan's usage for the strip: the office hides the meters. Another
+// account's (acct_page_usage) can be unknown: "--".
+static void usage_text(const UsageData* d, char* usage, size_t cap, bool* usage_hot) {
     const int s = (int)(d->session_pct + 0.5f), w = (int)(d->weekly_pct + 0.5f);
-    if (d->codex) snprintf(usage, sizeof(usage), "Codex %d%%", s);
-    else if (d->enterprise) snprintf(usage, sizeof(usage), "Spend %d%%", s);
-    else if (d->weekly_only) snprintf(usage, sizeof(usage), "Week %d%%", w);
-    else if (d->session_reset_mins < 0) snprintf(usage, sizeof(usage), "5h --   week %d%%", w);
-    else snprintf(usage, sizeof(usage), "5h %d%%   week %d%%", s, w);
+    char ws[8];
+    if (d->ac_count > 0 && d->weekly_pct < 0) snprintf(ws, sizeof(ws), "--");
+    else snprintf(ws, sizeof(ws), "%d%%", w);
+    if (d->ac_count > 0 && d->session_pct < 0) {
+        if (d->codex) snprintf(usage, cap, "Codex --");
+        else if (d->enterprise) snprintf(usage, cap, "Spend --");
+        else if (d->weekly_only) snprintf(usage, cap, "Week --");
+        else snprintf(usage, cap, "5h --   week %s", ws);
+    }
+    else if (d->codex) snprintf(usage, cap, "Codex %d%%", s);
+    else if (d->enterprise) snprintf(usage, cap, "Spend %d%%", s);
+    else if (d->weekly_only) snprintf(usage, cap, "Week %s", ws);
+    else if (d->session_reset_mins < 0) snprintf(usage, cap, "5h --   week %s", ws);
+    else snprintf(usage, cap, "5h %d%%   week %s", s, ws);
     // A limit used up colours it; extra usage paying for requests is said.
-    usage_hot = strcmp(d->status, "limited") == 0;
+    *usage_hot = strcmp(d->status, "limited") == 0;
     if (strcmp(d->status, "overage") == 0) {
         const size_t n = strlen(usage);
-        snprintf(usage + n, sizeof(usage) - n, "  +extra");
+        snprintf(usage + n, cap - n, "  +extra");
     }
 }
 
 void team_view_on_payload(const UsageData* d) {
-    usage_text(d);
+    usage_text(d, usage, sizeof(usage), &usage_hot);
+    // Each account's, for its offices: the classic fields for `ai`'s (they
+    // say whether a limit is used up), the `ac` entry for the others.
+    n_accts = d->ac_count;
+    for (int a = 0; a < n_accts; a++) {
+        static UsageData one;                      // ~1 KB: not on the stack
+        acct_page_usage(d, a, &one);
+        usage_text(&one, acct_usage[a], sizeof(acct_usage[a]), &acct_hot[a]);
+        snprintf(acct_label[a], sizeof(acct_label[a]), "%s", d->ac[a].label);
+    }
     if (d->team_view >= 0) {
         const bool on = d->team_view != 0;
         if (d->team_skin >= 0 && d->team_skin != team_skin()) {
@@ -312,6 +353,10 @@ void team_view_on_payload(const UsageData* d) {
         TeamDeskIn in[TEAM_MAX];
         const int n = team_parse(d->team, in, TEAM_MAX);
         team_parse_extra(d->team_extra, in, n);
+        // `ta`: offices by account; a desk of no known account sits with
+        // the shown one's.
+        if (d->ac_count > 0 && d->has_ta)
+            for (int k = 0; k < n; k++) in[k].acct = k < d->ta_n && d->ta[k] >= 0 ? d->ta[k] : d->ai;
         team_set(in, n);
         // Off screen nobody walks: arrivals are simply there next time.
         if (!visible) team_snap();
@@ -332,7 +377,9 @@ bool team_view_tap(int x, int y) {
     if (!parent) return false;
     const bool side = x < TEAM_W / 3 || x >= TEAM_W - TEAM_W / 3;
     const bool right = x >= TEAM_W - TEAM_W / 3;
-    // The views in a ring: the meters, then each office.
+    // The views in a ring: each account's limits page (one without `ac`),
+    // then each office, then back to the first page (accounts.h).
+    const int pages = ui_pages(), offices = enabled ? team_offices() : 0;
     if (visible) {
         // A card closes on any tap; a tap on a desk opens its card.
         if (card_id >= 0) { card_close(); return true; }
@@ -340,16 +387,27 @@ bool team_view_tap(int x, int y) {
         if (desk >= 0) { card_open(desk); return true; }
         if (!side) return true;
         office_before = -1;                        // the user chose where to look
-        const int next = office + (right ? 1 : -1);
-        if (next < 0 || next >= team_offices()) team_view_show(false);
-        else { office = next; paint(); }
+        const int next = acct_ring_step(pages + office, pages, offices, right);
+        if (next < pages) {
+            ui_page_tap(next);
+            team_view_show(false);
+        } else {
+            ui_page_tap(-1);
+            office = next - pages;
+            paint();
+        }
         return true;
     }
     // One view only: every tap is the pet's, as it was.
-    if (!enabled) return false;
+    if (!enabled && pages <= 1) return false;
     if (y < 0 || y < pet_bottom) return false;     // the pet and its stats: the peek
-    if (side) {
-        office = right ? 0 : team_offices() - 1;
+    if (!side) return enabled;                     // no office: the middle stays the pet's
+    const int next = acct_ring_step(ui_page(), pages, offices, right);
+    if (next < pages) {
+        ui_page_tap(next);
+    } else {
+        ui_page_tap(-1);
+        office = next - pages;
         team_view_show(true);
     }
     return true;

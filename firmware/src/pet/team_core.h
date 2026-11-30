@@ -40,6 +40,7 @@ typedef struct {
     int8_t  ctx;      // context used, 0..TEAM_CTX_FULL; -1 unknown
     char    mode;     // permission mode: 'p' plan, '-' default, ...
     char    model;    // 'f' 'o' 's' 'h' ..., '-' unknown
+    int8_t  acct;     // its account (`ta`, 0-9); -1 = none (team_parse sets it)
 } TeamDeskIn;
 
 #define TEAM_CTX_FULL 35
@@ -106,6 +107,21 @@ void      team_set_skin(int skin);     // then team_snap()
 // Which cubicle gets which arrangement of desks (rows, island, L).
 void      team_set_seed(uint32_t seed);
 int       team_offices(void);          // 1 with up to six sessions, else one per six
+
+// Offices by account. When any session given to team_set has an account
+// (TeamDeskIn.acct >= 0), each account's sessions, in order, fill offices of
+// their own (team_per_office() to an office), the offices in account order;
+// an account with no session has none. Otherwise the plain order, as before.
+// team_group is the rule: each session's slot (office * per + desk), each
+// office's account (-1 none) and which of its account's offices it is, into
+// arrays of max_offices; returns the offices (1 at least).
+int team_group(const int8_t* acct, int n, int per, uint8_t* slot,
+               int8_t* office_acct, int8_t* office_nth, int max_offices);
+int team_office_account(int office);   // -1 when not by account
+int team_office_nth(int office);       // 0-based among its account's offices
+int team_account_offices(int acct);    // all offices when not by account
+// Sessions of an account (all, when not by account), and their sub-agents.
+int team_account_sessions(int acct, int* agents);
 int       team_bar_y(void);            // top of the status strip
 int       team_sessions(void);
 int       team_agents(void);           // sub-agents, all desks

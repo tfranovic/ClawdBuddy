@@ -13,6 +13,7 @@
 #include "logo.h"
 
 LV_FONT_DECLARE(font_styrene_14);
+LV_FONT_DECLARE(font_styrene_16);
 #include "clawd_still.h"
 #include "icons.h"
 #include "hal/board_caps.h"
@@ -22,6 +23,7 @@ LV_FONT_DECLARE(font_styrene_14);
 #include "fable.h"
 #include "pet/pet_home.h"
 #include "pet/team_view.h"
+#include "accounts.h"
 
 // Where everything goes, from the panel's shape (layout.h). Computed once in
 // ui_init() and treated as const for the rest of the program; a new panel
@@ -263,8 +265,13 @@ static lv_color_t pct_color(float pct) {
 static bool pace_marker = false;
 static lv_obj_t* tick_session = nullptr;
 static lv_obj_t* tick_weekly  = nullptr;
-static UsageData last_data;                 // recoloured when the setting changes
+static UsageData last_data;                 // the last payload's numbers
 static bool have_last_data = false;
+// More than one account (`ac`): which limits page is up, and its numbers
+// (last_data itself on `ai`'s page; recoloured when the setting changes).
+static AcctPages pages;
+static UsageData page_data;
+static lv_obj_t* lbl_account = nullptr;     // the page's account, over the stats
 
 static lv_color_t bar_color(float used_pct, int reset_mins, int window_mins) {
     if (pace_marker) {
@@ -710,6 +717,27 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_clear_flag(usage_group, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(usage_group, LV_OBJ_FLAG_EVENT_BUBBLE);
 
+    // The account a limits page is about, when the app watches more than one:
+    // small and dim on the clock's line, over the stats column (the pet's
+    // canvas ends left of it), cut short of the clock (place_account_label).
+    // Elsewhere: over the first card's left end.
+    lbl_account = lv_label_create(usage_group);
+    lv_label_set_text(lbl_account, "");
+    lv_obj_set_style_text_font(lbl_account, &font_styrene_16, 0);
+    themed_text(lbl_account, TH_DIM);
+    lv_label_set_long_mode(lbl_account, LV_LABEL_LONG_DOT);
+    lv_obj_clear_flag(lbl_account, LV_OBJ_FLAG_CLICKABLE);
+    const int16_t acct_h = lv_font_get_line_height(&font_styrene_16);
+    if (L.pet_home && L.title_font[0]) {
+        lv_obj_set_pos(lbl_account, L.stats.x,
+                       L.title_y[0] + (lv_font_get_line_height(L.title_font[0]) - acct_h) / 2);
+        lv_obj_set_size(lbl_account, L.stats.w, acct_h);
+    } else {
+        lv_obj_set_pos(lbl_account, L.card[0].x, L.card[0].y - acct_h - 2);
+        lv_obj_set_size(lbl_account, L.card[0].w, acct_h);
+    }
+    lv_obj_add_flag(lbl_account, LV_OBJ_FLAG_HIDDEN);
+
     panel_session = make_usage_panel(usage_group, L.card[0], L.pills[0],
                      &lbl_session_pct, &lbl_session_label,
                      &bar_session, &lbl_session_reset);
@@ -767,6 +795,7 @@ static const char* still_shown = nullptr;   // minimal mode: status word on scre
 void ui_init(void) {
     const BoardCaps& caps = board_caps();
     L = layout_compute({ caps.width, caps.height, caps.round_panel });
+    acct_pages_init(&pages);
 
     lv_obj_t* scr = lv_screen_active();
     themed_bg(scr, TH_BG);
@@ -1045,17 +1074,53 @@ static void apply_period_colors(const UsageData* data) {
 void ui_set_pace_marker(bool on) {
     if (on == pace_marker) return;
     pace_marker = on;
-    if (have_last_data) apply_bar_colors(&last_data);
+    if (have_last_data) apply_bar_colors(&page_data);
 }
 
 void ui_apply_theme(void) {
     for (int i = 0; i < n_themed; i++) paint(themed[i]);
     apply_pair_text();   // its last line follows the hold state
     if (have_last_data) {
-        apply_bar_colors(&last_data);
-        if (codex_resets_card(&last_data)) draw_resets_card(&last_data);
-        if (last_data.enterprise) apply_period_colors(&last_data);
+        apply_bar_colors(&page_data);
+        if (codex_resets_card(&page_data)) draw_resets_card(&page_data);
+        if (page_data.enterprise && page_data.time_pct >= 0) apply_period_colors(&page_data);
     }
+}
+
+// The account's label over the stats, left of the clock: as wide as the
+// room the clock leaves (the clock is right-aligned and its width changes).
+static void place_account_label(void) {
+    if (!lbl_account || lv_obj_has_flag(lbl_account, LV_OBJ_FLAG_HIDDEN)) return;
+    if (!L.pet_home) return;                       // placed once, beside the first card
+    int16_t room = L.stats.w;
+    if (!lv_obj_has_flag(lbl_title, LV_OBJ_FLAG_HIDDEN))
+        room -= layout_text_width(lv_obj_get_style_text_font(lbl_title, LV_PART_MAIN), lv_label_get_text(lbl_title)) + 12;
+    lv_obj_set_width(lbl_account, room > 0 ? room : 0);
+}
+
+static void draw_meters(const UsageData* data);
+
+// The limits page on screen: the classic fields for `ai`'s page (and for
+// the only page, without `ac`), else that account's `ac` entry.
+static void draw_page(void) {
+    acct_page_usage(&last_data, pages.page, &page_data);
+    if (last_data.ac_count > 0) {
+        lv_label_set_text(lbl_account, last_data.ac[pages.page].label);
+        lv_obj_clear_flag(lbl_account, LV_OBJ_FLAG_HIDDEN);
+        place_account_label();
+    } else {
+        lv_obj_add_flag(lbl_account, LV_OBJ_FLAG_HIDDEN);
+    }
+    draw_meters(&page_data);
+}
+
+int ui_pages(void) { return pages.pages; }
+int ui_page(void) { return pages.page; }
+
+void ui_page_tap(int page) {
+    const int before = pages.page;
+    acct_pages_tap(&pages, page, lv_tick_get());
+    if (have_last_data && pages.page != before) draw_page();
 }
 
 void ui_update(const UsageData* data) {
@@ -1082,12 +1147,21 @@ void ui_update(const UsageData* data) {
         apply_title_font();
     }
 
+    // One page per account: the one the app says unless a tap chose another.
+    acct_pages_set(&pages, data->ac_count, data->ai, last_data_ms);
+    draw_page();
+}
+
+static void draw_meters(const UsageData* data) {
     int s_pct = (int)(data->session_pct + 0.5f);
     const bool resets_card = codex_resets_card(data);
     // No 5-hour limit: the one card left sits in the middle of the space the
     // two cards take, unless a Codex account's Resets card takes the second.
+    // Another account's spend-capped page has no period figures: its spend
+    // card stands alone too.
     const bool fable = fable_card(data);
-    const bool lone = data->weekly_only && !resets_card && !fable;
+    const bool spend_only = data->enterprise && data->time_pct < 0;
+    const bool lone = (data->weekly_only && !resets_card && !fable) || spend_only;
 
     // LVGL skips the set when the position hasn't changed.
     if (panel_session)
@@ -1102,7 +1176,10 @@ void ui_update(const UsageData* data) {
         lv_obj_clear_flag(lbl_session_pct_sym, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(lbl_spending_desc,   LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_spending_status,   LV_OBJ_FLAG_HIDDEN);
-        if (panel_weekly) lv_obj_clear_flag(panel_weekly, LV_OBJ_FLAG_HIDDEN);
+        if (panel_weekly) {
+            if (spend_only) lv_obj_add_flag(panel_weekly, LV_OBJ_FLAG_HIDDEN);
+            else            lv_obj_clear_flag(panel_weekly, LV_OBJ_FLAG_HIDDEN);
+        }
     } else {
         // No 5-hour limit (verified Ultra): the week moves up into the first
         // card and the second card goes away. A Codex account's main meter is
@@ -1120,20 +1197,29 @@ void ui_update(const UsageData* data) {
     }
 
     char buf[48];
+    // Another account's page can have no reading yet: "--%", no reset.
+    const bool s_unknown = data->ac_count > 0 && data->session_pct < 0;
+    const bool w_unknown = data->ac_count > 0 && data->weekly_pct < 0;
+    if (s_unknown) s_pct = 0;
 
     if (data->enterprise) {
-        lv_label_set_text_fmt(lbl_session_pct, "%d", s_pct);
+        if (s_unknown) lv_label_set_text(lbl_session_pct, "--");
+        else           lv_label_set_text_fmt(lbl_session_pct, "%d", s_pct);
         lv_obj_align_to(lbl_session_pct_sym, lbl_session_pct,
                         LV_ALIGN_OUT_RIGHT_TOP, 4, 12);
     } else {
-        lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
-        format_reset_time(data->session_reset_mins, buf, sizeof(buf), data->weekly_only ? "---" : "Not started");
+        if (s_unknown) lv_label_set_text(lbl_session_pct, "--%");
+        else           lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
+        format_reset_time(s_unknown ? -1 : data->session_reset_mins, buf, sizeof(buf),
+                          data->weekly_only || s_unknown ? "---" : "Not started");
         lv_label_set_text(lbl_session_reset, buf);
     }
 
     lv_bar_set_value(bar_session, s_pct, LV_ANIM_ON);
 
-    if (data->enterprise) {
+    if (spend_only) {
+        // No period figures for another account: the second card is hidden.
+    } else if (data->enterprise) {
         // Period box: time % + dynamic pace color + "Resets <date>" label
         lv_label_set_text(lbl_weekly_label, L.pills[3]);
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", data->time_pct);
@@ -1151,11 +1237,12 @@ void ui_update(const UsageData* data) {
         lv_obj_set_style_text_font(lbl_weekly_reset, L.reset_font, 0);
         lv_label_set_text(lbl_weekly_reset, buf);
     } else {
-        int w_pct = (int)(data->weekly_pct + 0.5f);
+        int w_pct = w_unknown ? 0 : (int)(data->weekly_pct + 0.5f);
         lv_label_set_text(lbl_weekly_label, L.pills[1]);
-        lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
+        if (w_unknown) lv_label_set_text(lbl_weekly_pct, "--%");
+        else           lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
         lv_bar_set_value(bar_weekly, w_pct, LV_ANIM_ON);
-        format_reset_time(data->weekly_reset_mins, buf, sizeof(buf), "---");
+        format_reset_time(w_unknown ? -1 : data->weekly_reset_mins, buf, sizeof(buf), "---");
         lv_obj_set_style_text_font(lbl_weekly_reset, L.reset_font, 0);
         lv_label_set_text(lbl_weekly_reset, buf);
     }
@@ -1240,8 +1327,12 @@ void ui_tick_anim(void) {
                 snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
             }
             lv_label_set_text(lbl_title, tbuf);
+            place_account_label();
         }
     }
+
+    // A tap's choice of page runs out: back to the account the app shows.
+    if (acct_pages_tick(&pages, now) && have_last_data) draw_page();
 
     if (alert_active) return;          // the status line holds the alert message
 

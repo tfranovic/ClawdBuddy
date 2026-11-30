@@ -1,5 +1,6 @@
 #include "payload.h"
 #include "button_action.h"
+#include "accounts.h"
 #include <ArduinoJson.h>
 #include <string.h>
 
@@ -142,6 +143,19 @@ bool payload_parse(const char* json, UsageData* out, const char** err) {
     d.btn_pwr       = button_field(doc["k3"]);
     d.has_theme = theme_parse_hex(doc["th"] | "", d.theme);
     d.has_fable_color = theme_parse_rgb(doc["fc"] | "", &d.fable_color);
+
+    // Every account's limits (two or more accounts). `ai` must name one of
+    // them, or none of it is used: the classic fields must belong to a page.
+    d.ac_count = (int8_t)acct_parse(doc["ac"] | "", d.ac, ACCT_MAX);
+    JsonVariant ai = doc["ai"];
+    if (d.ac_count > 0 && ai.is<int>() && ai.as<int>() >= 0 && ai.as<int>() < d.ac_count) {
+        d.ai = (int8_t)ai.as<int>();
+        d.has_ta = !doc["ta"].isNull();
+        d.ta_n = (int8_t)acct_parse_ta(doc["ta"] | "", d.ac_count, d.ta, ACCT_DESKS);
+    } else {
+        d.ac_count = 0;
+        memset(d.ac, 0, sizeof(d.ac));
+    }
 
     d.ok = doc["ok"] | false;
     d.valid = true;

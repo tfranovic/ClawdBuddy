@@ -15,6 +15,14 @@ void ui_tick_anim(void);
 void ui_update_ble_status(ble_state_t state, const char* name, const char* mac);
 void ui_update_battery(int percent, bool charging, bool usb_power);  // percent < 0 = no battery
 
+// Limits pages, one per account when the app sends `ac` (accounts.h), else
+// one. The page shown follows the app's `ai` unless a side tap chose a view
+// in the last minute: ui_page_tap(page) shows `page` and pins it,
+// ui_page_tap(-1) (an office was chosen) only pins.
+int  ui_pages(void);
+int  ui_page(void);
+void ui_page_tap(int page);
+
 // True while the meters show live numbers (connected, data fresh) rather than
 // the pairing hint or the stale-data idle view.
 bool ui_meters_live(void);

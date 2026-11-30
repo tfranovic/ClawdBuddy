@@ -26,6 +26,10 @@
 //   rc  Codex reset credits held (0-999, -1 absent)
 //   rx  each held credit's expiry date ("Dec 1"), soonest first, at most 10
 //       (resets_expiry_n -1 absent)
+//   ac  every account's limits (accounts.h acct_parse), ac_count 0 absent or
+//       malformed; ai the entry the classic fields describe (ac is dropped
+//       when ai is missing or out of range); ta each desk's account, read
+//       only with ac (has_ta)
 //
 // Returns false on malformed JSON; `*err` (if non-null) then points at a
 // static description. `out` is fully overwritten on success, untouched on

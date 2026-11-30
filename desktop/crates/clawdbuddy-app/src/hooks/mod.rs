@@ -24,6 +24,7 @@
 //! byte apart from the alert's `k` and `p`, which older readers ignore.
 
 pub mod install;
+pub mod remote;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -85,22 +86,31 @@ impl Mode {
 /// Run the hook: read `input` (the hook JSON), write under `state_dir`.
 /// Errors are swallowed; the caller exits 0 regardless.
 pub fn run(mode: Mode, input: &str, state_dir: &Path, now_unix: u64) {
+    run_for(mode, input, state_dir, now_unix, None);
+}
+
+/// [`run`] for a hook that ran elsewhere: with `account` (a remote server's
+/// `ssh://<name>`, [`clawdbuddy_core::remote`]) as the session's account in
+/// `events.log`, `team.log` and the rest, rather than the one its
+/// transcript path names, and no file of this computer opened for it (the
+/// transcript lives on the server). `None` is [`run`].
+pub fn run_for(mode: Mode, input: &str, state_dir: &Path, now_unix: u64, account: Option<&str>) {
     if fs::create_dir_all(state_dir).is_err() {
         return;
     }
     // Invalid JSON: the script's jq calls all fail, so nothing is written.
     let Ok(v) = serde_json::from_str::<Value>(input) else { return };
     if mode.log_too {
-        let _ = log_event(&v, state_dir, now_unix);
+        let _ = log_event(&v, state_dir, now_unix, account);
     }
     let _ = write_last_tool(&v, state_dir);
-    let _ = log_team(&v, state_dir, now_unix);
+    let _ = log_team(&v, state_dir, now_unix, account);
     let _ = match mode.action {
         Action::Alert if informational(&v) => Ok(()),
         Action::Alert => write_alert(&v, state_dir),
         Action::Clear => touch_clear(&v, state_dir),
-        Action::Event => log_event(&v, state_dir, now_unix),
-        Action::Tool if is_question(&v) => log_event(&v, state_dir, now_unix).and(write_alert(&v, state_dir)),
+        Action::Event => log_event(&v, state_dir, now_unix, account),
+        Action::Tool if is_question(&v) => log_event(&v, state_dir, now_unix, account).and(write_alert(&v, state_dir)),
         Action::Tool | Action::Team | Action::StatusLine | Action::None => Ok(()),
     };
 }
@@ -146,19 +156,24 @@ pub fn account_of(v: &Value) -> Option<String> {
 /// `[A-Za-z0-9_.-]`, the config dir ([`account_of`]) as the rest of the line
 /// when the input has a transcript path.
 pub fn event_line(v: &Value, now_unix: u64) -> Option<String> {
+    event_line_for(v, now_unix, None)
+}
+
+/// [`event_line`] with the account given ([`run_for`]).
+pub fn event_line_for(v: &Value, now_unix: u64, account: Option<&str>) -> Option<String> {
     // `.hook_event_name` on a non-object is a jq error: no line.
     let obj = as_jq_object(v)?;
     let name = present(obj.get("hook_event_name")).map_or_else(|| "unknown".to_owned(), jq_tostring);
     let sid = present(obj.get("session_id")).map_or_else(|| "-".to_owned(), jq_tostring);
     let (name, sid) = (sanitize(&name), sanitize(&sid));
-    Some(match account_of(v) {
+    Some(match account.map(str::to_owned).or_else(|| account_of(v)) {
         Some(acct) => format!("{now_unix} {name} {} {acct}\n", if sid.is_empty() { "-" } else { &sid }),
         None => format!("{now_unix} {name} {sid}\n"),
     })
 }
 
-fn log_event(v: &Value, dir: &Path, now_unix: u64) -> io::Result<()> {
-    let Some(line) = event_line(v, now_unix) else { return Ok(()) };
+fn log_event(v: &Value, dir: &Path, now_unix: u64, account: Option<&str>) -> io::Result<()> {
+    let Some(line) = event_line_for(v, now_unix, account) else { return Ok(()) };
     let f = dir.join("events.log");
     if fs::metadata(&f).is_ok_and(|m| m.is_file() && m.len() > EVENTS_ROLL_BYTES) {
         let _ = fs::rename(&f, dir.join("events.log.1"));
@@ -250,10 +265,19 @@ fn background_agents(obj: &Map<String, Value>) -> Option<usize> {
 /// What else the team view reads from an event, as `+k=v,k=v`: the
 /// permission mode (`pm`), the model (`md`), the session's title (`tt`),
 /// the agents still running in the background at a Stop (`bg`), a tool call
-/// the user interrupted (`int`), a StopFailure's error (`er`). Names and
-/// counts only, never a prompt or a tool's input or output; the title is
-/// the one Claude Code shows for the session.
-fn team_extras(obj: &Map<String, Value>, event: &str, main_agent: bool) -> Option<String> {
+/// the user interrupted (`int`), a StopFailure's error (`er`), the
+/// session's account (`acct`, [`clawdbuddy_core::team::encode_account`]).
+/// Names and counts only, never a prompt or a tool's input or output; the
+/// title is the one Claude Code shows for the session. With the account
+/// `forced` (a remote server's), the transcript is never opened: it isn't
+/// on this computer.
+fn team_extras(
+    obj: &Map<String, Value>,
+    event: &str,
+    main_agent: bool,
+    account: Option<&str>,
+    forced: bool,
+) -> Option<String> {
     let text = |k: &str| obj.get(k).and_then(Value::as_str).map(sanitize).filter(|s| !s.is_empty());
     let mut out: Vec<String> = Vec::new();
     if let Some(m) = text("permission_mode") {
@@ -270,7 +294,12 @@ fn team_extras(obj: &Map<String, Value>, event: &str, main_agent: bool) -> Optio
     if main_agent && matches!(event, "SessionStart" | "UserPromptSubmit" | "Stop") {
         let given =
             obj.get("session_title").and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_owned);
-        let title = given.or_else(|| transcript_title(Path::new(obj.get("transcript_path").and_then(Value::as_str)?)));
+        let title = given.or_else(|| {
+            if forced {
+                return None;
+            }
+            transcript_title(Path::new(obj.get("transcript_path").and_then(Value::as_str)?))
+        });
         if let Some(t) = title.as_deref().and_then(title_token) {
             out.push(format!("tt={t}"));
         }
@@ -288,6 +317,9 @@ fn team_extras(obj: &Map<String, Value>, event: &str, main_agent: bool) -> Optio
             out.push(format!("er={e}"));
         }
     }
+    if let Some(a) = account {
+        out.push(format!("acct={}", clawdbuddy_core::team::encode_account(a)));
+    }
     (!out.is_empty()).then(|| format!("+{}", out.join(",")))
 }
 
@@ -298,6 +330,12 @@ fn team_extras(obj: &Map<String, Value>, event: &str, main_agent: bool) -> Optio
 /// input or an output; the extras are [`team_extras`]. `None` without a
 /// session id.
 pub fn team_line(v: &Value, now_unix: u64) -> Option<String> {
+    team_line_for(v, now_unix, None)
+}
+
+/// [`team_line`] with the account given ([`run_for`]); `None`: the one the
+/// transcript path names ([`account_of`]).
+pub fn team_line_for(v: &Value, now_unix: u64, account: Option<&str>) -> Option<String> {
     let obj = v.as_object()?;
     let text = |k: &str| obj.get(k).and_then(Value::as_str).map(sanitize).filter(|s| !s.is_empty());
     let event = text("hook_event_name")?;
@@ -307,13 +345,16 @@ pub fn team_line(v: &Value, now_unix: u64) -> Option<String> {
     // A project whose name starts with `+` would read as extras.
     let project = project_of(obj.get("cwd")).unwrap_or_default();
     let project = project.trim_start_matches('+');
-    let extras = team_extras(obj, &event, agent.is_none()).map(|e| e + " ").unwrap_or_default();
+    let acct = account.map(str::to_owned).or_else(|| account_of(v));
+    let extras = team_extras(obj, &event, agent.is_none(), acct.as_deref(), account.is_some())
+        .map(|e| e + " ")
+        .unwrap_or_default();
     let dash = |o: Option<String>| o.unwrap_or_else(|| "-".to_owned());
     Some(format!("{now_unix} {event} {sid} {} {} {extras}{project}\n", dash(agent), dash(detail)))
 }
 
-fn log_team(v: &Value, dir: &Path, now_unix: u64) -> io::Result<()> {
-    let Some(line) = team_line(v, now_unix) else { return Ok(()) };
+fn log_team(v: &Value, dir: &Path, now_unix: u64, account: Option<&str>) -> io::Result<()> {
+    let Some(line) = team_line_for(v, now_unix, account) else { return Ok(()) };
     let f = dir.join("team.log");
     if fs::metadata(&f).is_ok_and(|m| m.is_file() && m.len() > TEAM_ROLL_BYTES) {
         let _ = fs::rename(&f, dir.join("team.log.1"));
@@ -453,6 +494,13 @@ fn touch_clear(v: &Value, dir: &Path) -> io::Result<()> {
 /// return the line to show. Unlike a hook, what this prints is what the
 /// user sees under the prompt.
 pub fn status_line(input: &str, state_dir: &Path, now_unix: u64) -> String {
+    status_line_for(input, state_dir, now_unix, None)
+}
+
+/// [`status_line`] for a status line that ran elsewhere, with `account` as
+/// the session's ([`run_for`]). What it returns is only shown when it ran
+/// here.
+pub fn status_line_for(input: &str, state_dir: &Path, now_unix: u64, account: Option<&str>) -> String {
     use clawdbuddy_core::statusline;
     let Ok(v) = serde_json::from_str::<Value>(input) else { return String::new() };
     // The session's file as it stands: its token count is carried on.
@@ -461,7 +509,9 @@ pub fn status_line(input: &str, state_dir: &Path, now_unix: u64) -> String {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
         .and_then(|sid| fs::read_to_string(statusline::dir(state_dir).join(format!("{sid}.json"))).ok());
-    if let Some((sid, body)) = statusline::digest_after(&v, i64::try_from(now_unix).unwrap_or(0), before.as_deref()) {
+    if let Some((sid, body)) =
+        statusline::digest_for(&v, i64::try_from(now_unix).unwrap_or(0), before.as_deref(), account)
+    {
         let dir = statusline::dir(state_dir);
         if fs::create_dir_all(&dir).is_ok() {
             let tmp = dir.join(format!("{sid}.{}", std::process::id()));
@@ -520,6 +570,51 @@ mod tests {
         assert_eq!(Mode::parse(&args("event")), Mode { action: Action::Event, log_too: false });
         assert_eq!(Mode::parse(&args("bogus event")), Mode { action: Action::None, log_too: true });
         assert_eq!(Mode::parse(&[]), Mode { action: Action::None, log_too: false });
+    }
+
+    // A hook that ran on a remote server: every file names the server's
+    // account, and no local file is opened for it. A local hook names the
+    // account its transcript path does, in team.log too.
+    #[test]
+    fn a_remote_hook_is_the_servers() {
+        let d = dir("remote");
+        // A local file at the transcript path, with a title in it.
+        let tdir = d.join("acct/projects/p");
+        fs::create_dir_all(&tdir).unwrap();
+        fs::write(tdir.join("s1.jsonl"), "{\"type\":\"ai-title\",\"aiTitle\":\"Local title\"}\n").unwrap();
+        let input = json!({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/srv/api",
+            "transcript_path": tdir.join("s1.jsonl").to_string_lossy()});
+        let local = d.join("acct").to_string_lossy().into_owned();
+        assert_eq!(
+            team_line(&input, 9).unwrap(),
+            format!(
+                "9 UserPromptSubmit s1 - - +tt=Local_title,acct={} api\n",
+                clawdbuddy_core::team::encode_account(&local)
+            )
+        );
+        assert_eq!(
+            team_line_for(&input, 9, Some("ssh://work")).unwrap(),
+            "9 UserPromptSubmit s1 - - +acct=ssh://work api\n",
+            "the server's transcript isn't here: no title read"
+        );
+        assert_eq!(event_line_for(&input, 9, Some("ssh://work")).unwrap(), "9 UserPromptSubmit s1 ssh://work\n");
+
+        let state = d.join("state");
+        run_for(Mode::parse(&args("clear event")), &input.to_string(), &state, 100, Some("ssh://work"));
+        assert_eq!(fs::read_to_string(state.join("events.log")).unwrap(), "100 UserPromptSubmit s1 ssh://work\n");
+        let team = fs::read_to_string(state.join("team.log")).unwrap();
+        assert_eq!(team, "100 UserPromptSubmit s1 - - +acct=ssh://work api\n");
+        assert!(state.join("clear-s1").exists());
+        let read = clawdbuddy_core::team::parse_line(team.trim_end()).unwrap();
+        assert_eq!(read.extras, vec![("acct".to_owned(), "ssh://work".to_owned())]);
+        let logged = clawdbuddy_core::events::parse_line("100 UserPromptSubmit s1 ssh://work").unwrap();
+        assert_eq!(logged.account.as_deref(), Some(Path::new("ssh://work")));
+
+        let sl = json!({"session_id": "s1", "transcript_path": "/home/u/.claude/projects/p/s1.jsonl"}).to_string();
+        let _ = status_line_for(&sl, &state, 100, Some("ssh://work"));
+        let n = clawdbuddy_core::statusline::read_all(&state, 100);
+        assert_eq!(n["s1"].config_dir.as_deref(), Some(Path::new("ssh://work")));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

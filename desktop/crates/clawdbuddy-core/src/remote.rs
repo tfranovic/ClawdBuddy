@@ -934,6 +934,14 @@ pub fn inbox_command(server: &RemoteServer) -> String {
     sh_command(&inbox_script(server), false)
 }
 
+/// `ssh`'s full argument list for the inbox stream (the control sockets'
+/// folder made first). The caller runs it for as long as it lasts.
+pub fn stream_args(server: &RemoteServer, ctx: &SshContext) -> Vec<OsString> {
+    let mut args = ssh_args(server, &prepare(ctx));
+    args.push(inbox_command(server).into());
+    args
+}
+
 /// One frame of the inbox stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {

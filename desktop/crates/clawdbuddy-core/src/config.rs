@@ -1010,6 +1010,12 @@ pub fn parse_remotes(cfg: &ConfigFile, paths: &Paths) -> Vec<RemoteServer> {
             d.clone_into(&mut s.dir);
         }
         s.claude = get("claude").map(str::to_owned);
+        // A hand edit `ssh` would read as an option (a host starting with
+        // `-`), or anything else unusable, leaves the server out.
+        if let Err(e) = s.validate() {
+            log::warn!("remote server {name} left out: {e}");
+            continue;
+        }
         out.push(s);
     }
     out
@@ -1696,6 +1702,12 @@ mod tests {
         let s4 = Settings { remotes: Vec::new(), ..settings(&cfg.render()) };
         s4.apply_to(&mut cfg, &paths());
         assert_eq!(cfg.render(), "clock = auto\n");
+    }
+
+    #[test]
+    fn an_unusable_server_is_left_out() {
+        let s = settings("remotes = evil, ok\nremote_evil_host = -oProxyCommand=touch_x\nremote_evil_user = me\nremote_ok_host = h\nremote_ok_user = me\n");
+        assert_eq!(s.remotes.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["ok"]);
     }
 
     #[test]

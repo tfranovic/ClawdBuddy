@@ -73,6 +73,13 @@ pub fn digest(input: &Value, now: i64) -> Option<(String, String)> {
 /// pair differs from the one in `prev`, a new reply has come and its tokens
 /// are added. A reply the status line never ran for is not counted.
 pub fn digest_after(input: &Value, now: i64, prev: Option<&str>) -> Option<(String, String)> {
+    digest_for(input, now, prev, None)
+}
+
+/// [`digest_after`] with the account given (`Some`: a remote server's
+/// `ssh://<name>`, whose transcript path means nothing here) rather than
+/// read from the transcript path.
+pub fn digest_for(input: &Value, now: i64, prev: Option<&str>, account: Option<&str>) -> Option<(String, String)> {
     let sid = input.get("session_id")?.as_str()?;
     let safe = !sid.is_empty() && sid.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     if !safe {
@@ -92,12 +99,14 @@ pub fn digest_after(input: &Value, now: i64, prev: Option<&str>) -> Option<(Stri
     let limits = input.get("rate_limits");
     let win = |k: &str| window(limits.and_then(|l| l.get(k))).map(|w| json!({ "pct": w.pct, "reset": w.resets_at }));
     let cost = input.get("cost");
-    let dir = input
-        .get("transcript_path")
-        .and_then(Value::as_str)
-        .map(Path::new)
-        .and_then(|p| p.ancestors().find(|a| a.file_name().is_some_and(|n| n == "projects"))?.parent())
-        .and_then(Path::to_str);
+    let dir = account.or_else(|| {
+        input
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .map(Path::new)
+            .and_then(|p| p.ancestors().find(|a| a.file_name().is_some_and(|n| n == "projects"))?.parent())
+            .and_then(Path::to_str)
+    });
     let out = json!({
         "t": now,
         "ctx": ctx.map(|c| c.round().clamp(0.0, 100.0) as u8),
@@ -212,6 +221,9 @@ mod tests {
         assert_eq!(n.seven_day.unwrap().resets_at, 9000);
         assert_eq!(n.config_dir.as_deref(), Some(Path::new("/home/u/.claude")));
         assert_eq!(n.lines, Some((120, 7)));
+        // A remote server's: the account given, never the server's path.
+        let (_, text) = digest_for(&input(), 1000, None, Some("ssh://work")).unwrap();
+        assert_eq!(parse(&text).unwrap().config_dir.as_deref(), Some(Path::new("ssh://work")));
     }
 
     #[test]

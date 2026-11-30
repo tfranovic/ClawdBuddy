@@ -42,6 +42,21 @@ pub struct Payload {
     /// 5-hour limit, e.g. verified Ultra) or "ent" (spending limit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acct: Option<String>,
+    /// Every account's limits, when two or more have a reading
+    /// ([`encode_accounts`]): up to [`AC_MAX`] entries
+    /// `<kind><prov><label>,<s>,<sr>,<w>,<wr>` joined with `|`, in the
+    /// board's order. Dropped after `lt` when a write would not fit. Older
+    /// firmware ignores it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ac: Option<String>,
+    /// The index in `ac` of the account the classic fields (`s`, `w`,
+    /// `acct`, …) describe. Sent with `ac`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai: Option<u8>,
+    /// Each desk's account, one character per desk in `tm`'s order: an index
+    /// `0`-`9` into `ac`, `-` unknown. Sent with `tm` and only with `ac`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ta: Option<String>,
     /// Whose usage the numbers are: "codex" for a Codex account (the device
     /// draws its Codex screen); absent for Claude.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,10 +201,57 @@ pub struct Payload {
 
 /// Every key [`Payload`] can emit, in serialization order.
 pub const PAYLOAD_KEYS: &[&str] = &[
-    "s", "sr", "w", "wr", "wf", "st", "acct", "pv", "rc", "rx", "tp", "pd", "rd", "t", "tf", "c", "ok", "b", "m", "x",
-    "a", "e", "es", "n", "lt", "rp", "lv", "aa", "pm", "tv", "tm", "tx", "td", "ps", "ut", "tk", "aw", "k1", "k2",
-    "k3", "th", "fc",
+    "s", "sr", "w", "wr", "wf", "st", "acct", "ac", "ai", "ta", "pv", "rc", "rx", "tp", "pd", "rd", "t", "tf", "c",
+    "ok", "b", "m", "x", "a", "e", "es", "n", "lt", "rp", "lv", "aa", "pm", "tv", "tm", "tx", "td", "ps", "ut", "tk",
+    "aw", "k1", "k2", "k3", "th", "fc",
 ];
+
+/// The multi-account keys (every account's limits, and each desk's
+/// account): optional, and ignored by firmware that doesn't draw a page per
+/// account.
+pub const ACCOUNT_KEYS: &[&str] = &["ac", "ai", "ta"];
+
+/// The most accounts `ac` lists.
+pub const AC_MAX: usize = 4;
+
+/// One account's entry in `ac`: `<kind><prov><label>,<s>,<sr>,<w>,<wr>`.
+/// The kind is `p` (5-hour and week), `w` (week only: `s`/`sr` are `0,-1`)
+/// or `e` (spend-capped: `s`/`sr` the spend and its reset, `w`/`wr`
+/// `-1`); the provider `a` (Claude) or `o` (Codex). The numbers are the
+/// classic fields' for that reading as of `now` (`-1`: unknown or not
+/// started). With no reading yet: `p`, and `?` for all four.
+pub fn ac_entry(label: &str, provider: Provider, reading: Option<&UsageReading>, now: DateTime<Utc>) -> String {
+    let prov = if provider == Provider::Codex { 'o' } else { 'a' };
+    let Some(r) = reading else { return format!("p{prov}{label},?,?,?,?") };
+    let p = Payload::from_reading_in(r, now, &Utc);
+    let n = |v: Option<i64>| v.unwrap_or(-1);
+    let (s, sr, w, wr) = (n(p.s.map(i64::from)), n(p.sr), n(p.w.map(i64::from)), n(p.wr));
+    match p.acct.as_deref() {
+        Some("ent") => format!("e{prov}{label},{s},{sr},-1,-1"),
+        Some("week") => format!("w{prov}{label},0,-1,{w},{wr}"),
+        _ => format!("p{prov}{label},{s},{sr},{w},{wr}"),
+    }
+}
+
+/// Which accounts `ac` lists, by index into the board's order (`with_reading`
+/// says which have one): `None` unless two or more have a reading. At most
+/// [`AC_MAX`], in the board's order: the shown one (`active`) always, then
+/// those with a reading, then the rest.
+pub fn pick_accounts(with_reading: &[bool], active: Option<usize>) -> Option<Vec<usize>> {
+    if with_reading.iter().filter(|r| **r).count() < 2 {
+        return None;
+    }
+    let mut keep: Vec<usize> = active.filter(|a| *a < with_reading.len()).into_iter().collect();
+    for want in [true, false] {
+        for (i, r) in with_reading.iter().enumerate() {
+            if keep.len() < AC_MAX && *r == want && !keep.contains(&i) {
+                keep.push(i);
+            }
+        }
+    }
+    keep.sort_unstable();
+    Some(keep)
+}
 
 /// The fast-clock keys added in v0.4 (old firmware ignores them).
 pub const ADDITIVE_KEYS: &[&str] = &["a", "e", "es", "n", "rp"];
@@ -404,8 +466,12 @@ impl Payload {
     /// JSON for one write of at most `limit` bytes: shorten the alert message,
     /// then drop it, until it fits (Python daemon's `encode_payload`).
     pub fn encode(&self, limit: usize) -> Vec<u8> {
-        let mut data = self.to_json().into_bytes();
         let mut p = self.clone();
+        // The desks' accounts index `ac`: never one without the other.
+        if p.ac.is_none() || p.tm.is_none() {
+            p.ta = None;
+        }
+        let mut data = p.to_json().into_bytes();
         if data.len() > limit && (p.aw.is_some() || p.ps.is_some() || p.ut.is_some() || p.tk.is_some()) {
             p.aw = None;
             p.ps = None;
@@ -417,11 +483,20 @@ impl Payload {
             p.lt = None;
             data = p.to_json().into_bytes();
         }
+        // The other accounts' limits go together, the desks' accounts with
+        // them (`ta` means nothing without `ac`).
+        if data.len() > limit && (p.ac.is_some() || p.ta.is_some()) {
+            p.ac = None;
+            p.ai = None;
+            p.ta = None;
+            data = p.to_json().into_bytes();
+        }
         // The desks go together; a detail card the device asked for goes
         // before them (it keeps the desks it has).
         if data.len() > limit && p.tm.is_some() {
             p.tm = None;
             p.tx = None;
+            p.ta = None;
             data = p.to_json().into_bytes();
         }
         if data.len() > limit && p.td.is_some() {
@@ -721,6 +796,10 @@ mod tests {
             wf: Some(999),
             st: Some("overage".into()),
             acct: Some("week".into()),
+            // Dropped before the desks when a write is too big.
+            ac: None,
+            ai: None,
+            ta: None,
             pv: Some("codex".into()),
             rc: Some(999),
             rx: Some(vec!["Sep 30".into(); ResetCredits::MAX_EXPIRIES]),
@@ -764,6 +843,94 @@ mod tests {
     }
 
     #[test]
+    fn account_entries() {
+        use crate::usage::{SessionLimit, Spend};
+        let now = at("2026-10-14T00:00:00Z");
+        let pro = UsageReading {
+            session: Some(Window { pct: 45, resets_at: Some(at("2026-10-14T02:00:00Z")) }),
+            week: Some(Window { pct: 28, resets_at: Some(at("2026-10-16T18:40:00Z")) }),
+            ..Default::default()
+        };
+        assert_eq!(ac_entry("local", Provider::Claude, Some(&pro), now), "palocal,45,120,28,4000");
+        let idle = UsageReading { session: None, ..pro.clone() };
+        assert_eq!(ac_entry("local", Provider::Claude, Some(&idle), now), "palocal,0,-1,28,4000");
+        let week = UsageReading {
+            session: None,
+            week: Some(Window { pct: 61, resets_at: None }),
+            session_limit: SessionLimit::Absent,
+            ..Default::default()
+        };
+        assert_eq!(ac_entry("work", Provider::Claude, Some(&week), now), "wawork,0,-1,61,-1");
+        let spend = UsageReading {
+            spend: Some(Spend { pct: 54, resets_at: Some(at("2026-10-15T00:00:00Z")), period: None }),
+            ..Default::default()
+        };
+        assert_eq!(ac_entry("ent", Provider::Claude, Some(&spend), now), "eaent,54,1440,-1,-1");
+        let codex = UsageReading { provider: Provider::Codex, ..week.clone() };
+        assert_eq!(ac_entry("codex", Provider::Codex, Some(&codex), now), "wocodex,0,-1,61,-1");
+        assert_eq!(ac_entry("gpu", Provider::Claude, None, now), "pagpu,?,?,?,?");
+    }
+
+    #[test]
+    fn which_accounts_are_listed() {
+        assert_eq!(pick_accounts(&[true], Some(0)), None, "one account: no ac");
+        assert_eq!(pick_accounts(&[true, false, false], Some(0)), None, "one with a reading");
+        assert_eq!(pick_accounts(&[true, false, true], Some(2)), Some(vec![0, 1, 2]));
+        // At most four: the shown one, then those with a reading.
+        assert_eq!(pick_accounts(&[false, true, false, true, true, true], Some(5)), Some(vec![1, 3, 4, 5]));
+        assert_eq!(pick_accounts(&[true, true, false, false, false, true], Some(5)), Some(vec![0, 1, 2, 5]));
+    }
+
+    // `ac`/`ai`/`ta` go after `aw`… and `lt`, before the desks; `ta`
+    // never goes without `ac`.
+    #[test]
+    fn accounts_drop_before_the_desks() {
+        let p = Payload {
+            s: Some(4),
+            ok: true,
+            ac: Some("palocal,45,120,28,4000|wawork,0,-1,61,2500".into()),
+            ai: Some(1),
+            ta: Some("01".into()),
+            tm: Some("a3w20api|b2d00web".into()),
+            tx: Some("w3-fd--s".into()),
+            lt: Some("api: Bash".into()),
+            ut: Some("1,2,w".into()),
+            m: Some("hello there".into()),
+            ..Default::default()
+        };
+        let full = p.to_json().len();
+        let v = |b: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&b).unwrap();
+        let fits = |drop: &[&str]| {
+            let mut q = p.clone();
+            for k in drop {
+                match *k {
+                    "ut" => q.ut = None,
+                    "lt" => q.lt = None,
+                    "ac" => (q.ac, q.ai, q.ta) = (None, None, None),
+                    _ => unreachable!(),
+                }
+            }
+            q.to_json().len()
+        };
+        let got = v(p.encode(full));
+        assert!(got.get("ac").is_some() && got.get("ta").is_some());
+        let got = v(p.encode(fits(&["ut"])));
+        assert!(got.get("ut").is_none() && got.get("lt").is_some() && got.get("ac").is_some());
+        let got = v(p.encode(fits(&["ut", "lt"])));
+        assert!(got.get("lt").is_none() && got.get("ac").is_some());
+        let got = v(p.encode(fits(&["ut", "lt", "ac"])));
+        assert!(got.get("ac").is_none() && got.get("ai").is_none() && got.get("ta").is_none());
+        assert!(got.get("tm").is_some() && got["m"] == "hello there");
+        let got = v(p.encode(fits(&["ut", "lt", "ac"]) - 1));
+        assert!(got.get("tm").is_none() && got.get("tx").is_none());
+        // `ta` without `ac` never goes out, whatever was set.
+        let odd = Payload { ac: None, ai: None, ..p.clone() };
+        assert!(v(odd.encode(500)).get("ta").is_none());
+        let no_desks = Payload { tm: None, tx: None, ..p.clone() };
+        assert!(v(no_desks.encode(500)).get("ta").is_none());
+    }
+
+    #[test]
     fn full_payload_key_order() {
         let pl = Payload {
             s: Some(1),
@@ -773,6 +940,9 @@ mod tests {
             wf: Some(5),
             st: Some("allowed".into()),
             acct: Some("pro".into()),
+            ac: Some("palocal,1,2,3,4|wawork,0,-1,5,6".into()),
+            ai: Some(0),
+            ta: Some("01".into()),
             pv: Some("codex".into()),
             rc: Some(3),
             rx: Some(vec!["Dec 1".into()]),
@@ -850,7 +1020,7 @@ mod tests {
         }
         for k in &ours {
             assert!(
-                fw.contains(k) || ADDITIVE_KEYS.contains(&k.as_str()),
+                fw.contains(k) || ADDITIVE_KEYS.contains(&k.as_str()) || ACCOUNT_KEYS.contains(&k.as_str()),
                 "payload sends {k:?}, which the firmware doesn't read"
             );
         }

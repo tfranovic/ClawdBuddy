@@ -79,7 +79,7 @@ pub const MIN_GAP_SECS: i64 = 120;
 /// The folder holds a Codex sign-in, `auth.json`: a Codex home, not a
 /// Claude config dir.
 pub fn is_codex_dir(dir: &Path) -> bool {
-    dir.join("auth.json").is_file()
+    !crate::remote::is_remote(dir) && dir.join("auth.json").is_file()
 }
 
 /// The Codex CLI's home: `$CODEX_HOME` when set, else `~/.codex`.

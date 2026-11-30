@@ -206,11 +206,6 @@ pub const PAYLOAD_KEYS: &[&str] = &[
     "aw", "k1", "k2", "k3", "th", "fc",
 ];
 
-/// The multi-account keys (every account's limits, and each desk's
-/// account): optional, and ignored by firmware that doesn't draw a page per
-/// account.
-pub const ACCOUNT_KEYS: &[&str] = &["ac", "ai", "ta"];
-
 /// The most accounts `ac` lists.
 pub const AC_MAX: usize = 4;
 
@@ -1020,7 +1015,7 @@ mod tests {
         }
         for k in &ours {
             assert!(
-                fw.contains(k) || ADDITIVE_KEYS.contains(&k.as_str()) || ACCOUNT_KEYS.contains(&k.as_str()),
+                fw.contains(k) || ADDITIVE_KEYS.contains(&k.as_str()),
                 "payload sends {k:?}, which the firmware doesn't read"
             );
         }

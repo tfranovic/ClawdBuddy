@@ -515,7 +515,7 @@ pub struct Settings {
     /// Remote servers, each a Claude account keyed `ssh://<name>`
     /// ([`crate::remote`]): `remotes = work, gpu` and the
     /// `remote_<name>_host` / `_port` / `_user` / `_key` / `_dir` /
-    /// `_claude` keys. A listed name without a host and user, a bad name or
+    /// `_claude` / `_tested` keys. A listed name without a host and user, a bad name or
     /// a repeated one is left out.
     pub remotes: Vec<RemoteServer>,
     /// `/usage` poll interval while a session is working (s, >= 10).
@@ -992,7 +992,7 @@ pub fn remote_key(name: &str, field: &str) -> String {
 }
 
 /// The fields of a server's keys, in the order they are written.
-pub const REMOTE_FIELDS: [&str; 6] = ["host", "port", "user", "key", "dir", "claude"];
+pub const REMOTE_FIELDS: [&str; 7] = ["host", "port", "user", "key", "dir", "claude", "tested"];
 
 /// `remotes` and each listed server's keys ([`Settings::remotes`]).
 pub fn parse_remotes(cfg: &ConfigFile, paths: &Paths) -> Vec<RemoteServer> {
@@ -1010,6 +1010,7 @@ pub fn parse_remotes(cfg: &ConfigFile, paths: &Paths) -> Vec<RemoteServer> {
             d.clone_into(&mut s.dir);
         }
         s.claude = get("claude").map(str::to_owned);
+        s.tested = get("tested") == Some("1");
         // A hand edit `ssh` would read as an option (a host starting with
         // `-`), or anything else unusable, leaves the server out.
         if let Err(e) = s.validate() {
@@ -1022,7 +1023,7 @@ pub fn parse_remotes(cfg: &ConfigFile, paths: &Paths) -> Vec<RemoteServer> {
 }
 
 /// One server's keys as they should read (`None`: absent, the default).
-fn remote_values(s: &RemoteServer, paths: &Paths) -> [(&'static str, Option<String>); 6] {
+fn remote_values(s: &RemoteServer, paths: &Paths) -> [(&'static str, Option<String>); 7] {
     [
         ("host", Some(s.host.clone())),
         ("port", (s.port != crate::remote::DEFAULT_PORT).then(|| s.port.to_string())),
@@ -1030,6 +1031,7 @@ fn remote_values(s: &RemoteServer, paths: &Paths) -> [(&'static str, Option<Stri
         ("key", s.key.as_deref().map(|k| home_relative(k, &paths.home))),
         ("dir", (s.dir.trim() != crate::remote::DEFAULT_DIR).then(|| s.dir.trim().to_owned())),
         ("claude", s.claude.clone()),
+        ("tested", s.tested.then(|| "1".to_owned())),
     ]
 }
 
@@ -1697,6 +1699,16 @@ mod tests {
         assert_eq!(settings(&cfg.render()).remotes, vec![edited]);
         assert_eq!(cfg.get("remote_lab_key"), None);
         assert_eq!(cfg.get("remote_lab_port"), Some("2200"));
+
+        // A passing test is remembered as `_tested = 1`; a hand-written
+        // server without it reads as not tested.
+        assert!(!settings(&cfg.render()).remotes[0].tested);
+        let mut tested = settings(&cfg.render()).remotes[0].clone();
+        tested.tested = true;
+        let s5 = Settings { remotes: vec![tested], ..settings(&cfg.render()) };
+        s5.apply_to(&mut cfg, &paths());
+        assert_eq!(cfg.get("remote_lab_tested"), Some("1"));
+        assert!(settings(&cfg.render()).remotes[0].tested);
 
         // Removing it removes its keys.
         let s4 = Settings { remotes: Vec::new(), ..settings(&cfg.render()) };

@@ -112,7 +112,8 @@ is faked behind `FlashHardware`.
   `remotes` (server names, `[a-z0-9-]` 1–8, also the board label) with
   `remote_<name>_host`, `_port` (22), `_user`, `_key` (identity file;
   absent = agent / ssh defaults / `~/.ssh/config`), `_dir` (`~/.claude`)
-  and `_claude` (path of `claude` there): `Settings.remotes`, defaults left
+  `_claude` (path of `claude` there) and `_tested` (`1` once a connection
+  test passed: Add, or the row's Test): `Settings.remotes`, defaults left
   out of the file, a removed server's keys removed; values can't hold `#`
   (`RemoteServer::validate`),
   `poll_interval`, `heartbeat_interval`,
@@ -322,9 +323,17 @@ like local accounts.
   `"$HOME"/…` (`quote_path`).
 - **Host keys / test**: `scan_host_key` (`ssh-keyscan -p -T 10`, then
   `ssh-keygen -lf -` for fingerprints), `trust_host_key` appends to
-  `<state>/known_hosts`. `test_connection` → `TestReport` (OS, `claude` and
-  its version, folder, `.credentials.json`, a macOS server's Keychain
-  item); `passed()` needs the folder and a usage source.
+  `<state>/known_hosts`. `test_connection` → `TestReport`: the test script
+  (OS, `claude` and its version, the folder and whether it looks like
+  Claude Code's, `.credentials.json` present and readable, a macOS
+  server's Keychain item, and whether the inbox and `settings.json` can be
+  written: a file made and removed at once, no inbox made), then one real
+  usage read the way polls make it (`read_token` + the endpoint from this
+  computer, else `claude /usage` on the server; `UsageSource`,
+  `endpoint_miss`). `passed()` needs the connection, the folder and that
+  reading; the write checks and an unfamiliar folder are `Mark::Warn`
+  lines only. `test_connection_with` takes the clock and the endpoint call
+  (tests never reach Anthropic).
 - **Usage** (`remote::poll`, in the Claude poll task after the local
   accounts): `cat <dir>/.credentials.json` over SSH, the endpoint asked from
   this computer (`oauth::poll_with_token`); no token, or an expired or
@@ -378,7 +387,11 @@ like local accounts.
   on `HostKeyUnknown`, `scan_host_key` in the same background task; the
   fingerprints show with "Trust this server" (`trust_host_key`, then the
   test again). "Add" is on only while the last passing test is of the
-  fields as they are now (`add_ready`); it saves through `write_settings`.
+  fields as they are now (`add_ready`); it saves through `write_settings`
+  with `tested` set. Report lines: check, dash (a catch) or cross. Each
+  server row has Test (`test_listed`, the same test and host-key trust,
+  shown under the row; a pass sets `tested`), and a "Not tested" chip
+  while `tested` is off (a server written into the config by hand).
   Server rows: a Server tag, the status chip from `StatusSnapshot.remotes`
   and the account's `errors` entry (`dir` = `ssh://<name>`), On device, the
   hook state, Install/Update hooks (the same diff view as folders,

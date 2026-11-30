@@ -151,9 +151,14 @@ impl clawdbuddy_core::remote::Runner for FakeSsh {
             return refuse("Host key verification failed.");
         }
         if cmd.contains("os=%s") {
-            return ok(
-                "os=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.12 (Claude Code)\ndir=1\ncreds=1\n".into()
-            );
+            // No sign-in file, so the test's usage read is claude /usage on
+            // the server: nothing is sent to Anthropic from the demo.
+            return ok("os=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.12 (Claude Code)\ndir=1\n\
+                       claudedir=1\ninbox=1\nsettings=1\n"
+                .into());
+        }
+        if cmd.contains("-p /usage") {
+            return ok(include_str!("../../clawdbuddy-core/tests/fixtures/pro.json").into());
         }
         let mut files = self.files.lock().unwrap();
         if cmd.contains("@@absent") {

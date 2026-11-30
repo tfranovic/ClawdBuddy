@@ -110,6 +110,10 @@ pub struct RemoteServer {
     /// The path of `claude` on the server (`remote_<name>_claude`); `None`:
     /// found on a login shell's `PATH` and the usual install folders.
     pub claude: Option<String>,
+    /// It passed a connection test (`remote_<name>_tested`): set when it's
+    /// added from the Accounts page or tested there later. A server added
+    /// by hand in the config file shows as not tested until then.
+    pub tested: bool,
 }
 
 impl RemoteServer {
@@ -123,6 +127,7 @@ impl RemoteServer {
             key: None,
             dir: DEFAULT_DIR.to_owned(),
             claude: None,
+            tested: false,
         }
     }
 
@@ -726,13 +731,33 @@ pub fn poll(server: &RemoteServer, ctx: &SshContext, runner: &dyn Runner, plan: 
 
 // ---- the connection test ----
 
+/// How a [`ReportLine`] is marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Good news.
+    Ok,
+    /// Works, with a catch: doesn't stop the server being added.
+    Warn,
+    /// A problem: the server can't be added until it's fixed.
+    Bad,
+}
+
 /// One line of a [`TestReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportLine {
-    /// Good news (or neutral); `false`: a problem.
-    pub ok: bool,
+    /// Good, a catch, or a problem.
+    pub mark: Mark,
     /// What to show.
     pub text: String,
+}
+
+/// Where the connection test read the account's usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSource {
+    /// Anthropic's usage endpoint, with the server's sign-in file.
+    Endpoint,
+    /// `claude /usage`, run on the server.
+    ServerCli,
 }
 
 /// What [`test_connection`] found.
@@ -749,11 +774,30 @@ pub struct TestReport {
     pub claude_version: Option<String>,
     /// The Claude Code folder exists.
     pub dir_exists: bool,
-    /// `<dir>/.credentials.json` exists: usage comes from the endpoint.
+    /// The folder has something only Claude Code leaves there (`projects/`,
+    /// `sessions/`, `settings.json` or the sign-in file).
+    pub dir_is_claude: bool,
+    /// `<dir>/.credentials.json` exists.
     pub credentials_file: bool,
+    /// ... and this user can read it.
+    pub credentials_readable: bool,
     /// A macOS server keeps the sign-in in its Keychain: usage comes from
     /// `claude /usage` on the server.
     pub keychain: bool,
+    /// The hooks' inbox (`~/.clawdbuddy/inbox`, or where it would be made)
+    /// can be written.
+    pub inbox_writable: bool,
+    /// `<dir>/settings.json` can be written (or made): hooks can be
+    /// installed.
+    pub settings_writable: bool,
+    /// The usage read the test made, the way polls will make it; `None` when
+    /// it didn't get that far (no connection, no folder).
+    pub usage: Option<Result<UsageReading, UsageError>>,
+    /// Where that reading came from.
+    pub usage_source: Option<UsageSource>,
+    /// Why the endpoint wasn't used, when `claude /usage` answered instead
+    /// (an expired token, say).
+    pub endpoint_miss: Option<UsageError>,
     /// The folder as configured, for the lines.
     pub dir: String,
     /// The server's name, for the lines.
@@ -761,10 +805,11 @@ pub struct TestReport {
 }
 
 impl TestReport {
-    /// The server can be added: connected, the folder is there, and usage
-    /// has a source (a sign-in file, or `claude`).
+    /// The server can be added: connected, the folder is there, and its
+    /// usage was read. The hooks' checks only warn: the meters work without
+    /// them.
     pub fn passed(&self) -> bool {
-        self.error.is_none() && self.dir_exists && (self.credentials_file || self.claude.is_some())
+        self.error.is_none() && self.dir_exists && matches!(self.usage, Some(Ok(_)))
     }
 
     /// The host key has to be trusted first.
@@ -774,42 +819,108 @@ impl TestReport {
 
     /// The report as lines for the Accounts page.
     pub fn lines(&self) -> Vec<ReportLine> {
-        let line = |ok, text: String| ReportLine { ok, text };
+        let line = |mark, text: String| ReportLine { mark, text };
         if let Some(e) = &self.error {
-            return vec![line(false, e.message(&self.name))];
+            return vec![line(Mark::Bad, e.message(&self.name))];
         }
-        let mut out = vec![line(true, format!("Connected to {} ({}).", self.name, self.os.as_deref().unwrap_or("?")))];
+        let mut out =
+            vec![line(Mark::Ok, format!("Connected to {} ({}).", self.name, self.os.as_deref().unwrap_or("?")))];
         match (&self.claude, &self.claude_version) {
-            (Some(p), Some(v)) => out.push(line(true, format!("Found Claude Code {v} at {p}."))),
-            (Some(p), None) => out.push(line(true, format!("Found claude at {p}."))),
+            (Some(p), Some(v)) => out.push(line(Mark::Ok, format!("Found Claude Code {v} at {p}."))),
+            (Some(p), None) => out.push(line(Mark::Ok, format!("Found claude at {p}."))),
             (None, _) => out.push(line(
-                self.credentials_file,
-                "Claude Code wasn't found on the server's PATH (set remote_<name>_claude to its path).".into(),
+                Mark::Warn,
+                "Claude Code wasn't found on the server's PATH (set remote_<name>_claude to its path): \
+                 usage can only be read while the server's sign-in is fresh."
+                    .into(),
             )),
         }
         if !self.dir_exists {
-            out.push(line(false, format!("The folder {} doesn't exist on the server.", self.dir)));
+            out.push(line(Mark::Bad, format!("The folder {} doesn't exist on the server.", self.dir)));
             return out;
         }
-        out.push(line(true, format!("Found the folder {}.", self.dir)));
-        if self.credentials_file {
-            out.push(line(true, "Found its sign-in: usage comes from Anthropic's usage endpoint.".into()));
-        } else if self.keychain {
-            out.push(line(
-                self.claude.is_some(),
-                "The sign-in is in that Mac's Keychain: usage comes from claude /usage on the server.".into(),
-            ));
+        if self.dir_is_claude {
+            out.push(line(Mark::Ok, format!("Found the folder {}.", self.dir)));
         } else {
             out.push(line(
-                self.claude.is_some(),
-                "No sign-in file found: usage comes from claude /usage on the server.".into(),
+                Mark::Warn,
+                format!(
+                    "The folder {} has no projects, sessions, settings or sign-in: is it Claude Code's folder?",
+                    self.dir
+                ),
             ));
         }
+        if self.credentials_file && !self.credentials_readable {
+            out.push(line(Mark::Bad, format!("{}/.credentials.json can't be read by the SSH user.", self.dir)));
+        }
+        match &self.usage {
+            Some(Ok(r)) => {
+                let from = match self.usage_source {
+                    Some(UsageSource::ServerCli) => "claude /usage on the server",
+                    _ => "Anthropic's usage endpoint",
+                };
+                let mut text = format!("Read its usage from {from}: {}.", usage_summary(r));
+                if let Some(e) = &self.endpoint_miss {
+                    text.push_str(&format!(" (The sign-in file wasn't usable: {}.)", e.user_message(None)));
+                }
+                out.push(line(Mark::Ok, text));
+            }
+            Some(Err(e)) => {
+                let mut text = format!("Couldn't read its usage: {}", e.user_message(None));
+                if self.keychain {
+                    text.push_str(
+                        " That Mac keeps the sign-in in its Keychain, which is usually locked over SSH: \
+                         unlock it there (security unlock-keychain), or sign in to Claude Code with a \
+                         credentials file.",
+                    );
+                } else if !self.credentials_file && self.claude.is_none() {
+                    text.push_str(" There's no sign-in file and no claude to ask.");
+                }
+                out.push(line(Mark::Bad, text));
+            }
+            None => {}
+        }
+        out.push(if self.inbox_writable {
+            line(Mark::Ok, format!("The hooks can write to ~/{INBOX}."))
+        } else {
+            line(
+                Mark::Warn,
+                format!("~/{INBOX} can't be made in the home folder: the hooks won't be able to send events."),
+            )
+        });
+        out.push(if self.settings_writable {
+            line(Mark::Ok, format!("{}/settings.json can be written: hooks can be installed.", self.dir))
+        } else {
+            line(Mark::Warn, format!("{}/settings.json can't be written: hooks can't be installed.", self.dir))
+        });
         out
     }
 }
 
-/// The connection test's script: `key=value` lines.
+/// A reading in a few words: `5-hour 45 %, week 28 %`.
+pub fn usage_summary(r: &UsageReading) -> String {
+    let mut parts = Vec::new();
+    if let Some(sp) = &r.spend {
+        parts.push(format!("spend {} %", sp.pct));
+    }
+    if let Some(s) = &r.session {
+        parts.push(format!("5-hour {} %", s.pct));
+    } else if !r.no_session_limit() && r.spend.is_none() {
+        parts.push("5-hour window not started".into());
+    }
+    if let Some(w) = &r.week {
+        parts.push(format!("week {} %", w.pct));
+    }
+    if parts.is_empty() {
+        "no limits reported".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// The connection test's script: `key=value` lines. Reads only; the write
+/// checks make a file and remove it at once, in the first of the inbox, its
+/// parent or the home folder that exists (nothing is left behind).
 pub fn test_script(server: &RemoteServer) -> String {
     let d = quote_path(server.dir.trim().trim_end_matches('/'));
     let c = match &server.claude {
@@ -823,11 +934,19 @@ pub fn test_script(server: &RemoteServer) -> String {
          s=\"Claude Code-credentials-$h\""
             .to_owned()
     };
+    let inbox_dir = INBOX.rsplit_once('/').map_or(INBOX, |(parent, _)| parent);
     format!(
         "export PATH=\"{PATH_PREFIX}:$PATH\"; d={d}; o=$(uname -s 2>/dev/null); printf 'os=%s\\n' \"$o\"; \
          c={c}; if [ -n \"$c\" ] && [ -x \"$c\" ]; then printf 'claude=%s\\n' \"$c\"; \
          printf 'version=%s\\n' \"$(\"$c\" --version </dev/null 2>/dev/null | head -n 1)\"; fi; \
-         [ -d \"$d\" ] && echo dir=1; [ -f \"$d/.credentials.json\" ] && echo creds=1; \
+         if [ -d \"$d\" ]; then echo dir=1; \
+         {{ [ -d \"$d/projects\" ] || [ -d \"$d/sessions\" ] || [ -f \"$d/settings.json\" ] || \
+         [ -f \"$d/.credentials.json\" ]; }} && echo claudedir=1; \
+         if [ -e \"$d/settings.json\" ]; then [ -w \"$d/settings.json\" ] && echo settings=1; \
+         else [ -w \"$d\" ] && echo settings=1; fi; fi; \
+         [ -f \"$d/.credentials.json\" ] && echo creds=1; [ -r \"$d/.credentials.json\" ] && echo credsread=1; \
+         for p in \"$HOME/{INBOX}\" \"$HOME/{inbox_dir}\" \"$HOME\"; do if [ -d \"$p\" ]; then \
+         t=\"$p/.clawdbuddy-test-$$\"; ( : > \"$t\" ) 2>/dev/null && rm -f \"$t\" && echo inbox=1; break; fi; done; \
          if [ \"$o\" = Darwin ]; then {keychain}; \
          security find-generic-password -s \"$s\" >/dev/null 2>&1 && echo keychain=1; fi; exit 0"
     )
@@ -843,23 +962,83 @@ pub fn parse_report(server: &RemoteServer, stdout: &str) -> TestReport {
             "claude" if !v.is_empty() => r.claude = Some(v.to_owned()),
             "version" if !v.is_empty() => r.claude_version = Some(v.split_whitespace().next().unwrap_or(v).to_owned()),
             "dir" => r.dir_exists = v == "1",
+            "claudedir" => r.dir_is_claude = v == "1",
             "creds" => r.credentials_file = v == "1",
+            "credsread" => r.credentials_readable = v == "1",
             "keychain" => r.keychain = v == "1",
+            "inbox" => r.inbox_writable = v == "1",
+            "settings" => r.settings_writable = v == "1",
             _ => {}
         }
     }
     r
 }
 
-/// Connect to `server` and report what's there (blocking; run it off the
-/// UI thread).
+/// The endpoint call the test makes with a token (`None`: no token).
+pub type FetchUsage<'a> =
+    &'a dyn Fn(Option<crate::oauth::Token>, DateTime<Utc>) -> Option<Result<UsageReading, UsageError>>;
+
+/// Test a server before adding it: connect, look around (the test script),
+/// then read its usage the way polls will (the endpoint with the server's
+/// sign-in file, else `claude /usage` on the server). Read-only: the
+/// endpoint sends no message and `/usage` starts no window, and no token is
+/// ever refreshed here.
 pub fn test_connection(server: &RemoteServer, ctx: &SshContext, runner: &dyn Runner) -> TestReport {
-    match exec(server, ctx, runner, &sh_command(&test_script(server), true), None, SHORT_TIMEOUT) {
+    test_connection_with(server, ctx, runner, Utc::now(), &crate::oauth::poll_with_token)
+}
+
+/// [`test_connection`] with the clock and the endpoint call given (tests).
+pub fn test_connection_with(
+    server: &RemoteServer,
+    ctx: &SshContext,
+    runner: &dyn Runner,
+    now: DateTime<Utc>,
+    fetch: FetchUsage<'_>,
+) -> TestReport {
+    let mut r = match exec(server, ctx, runner, &sh_command(&test_script(server), true), None, SHORT_TIMEOUT) {
         Ok(out) => parse_report(server, &out.text()),
         Err(e) => {
-            TestReport { error: Some(e), dir: server.dir.clone(), name: server.name.clone(), ..Default::default() }
+            return TestReport {
+                error: Some(e),
+                dir: server.dir.clone(),
+                name: server.name.clone(),
+                ..Default::default()
+            };
         }
+    };
+    if !r.dir_exists {
+        return r;
     }
+    // The sign-in file first, as the idle source does.
+    let from_endpoint = if r.credentials_readable {
+        match read_token(server, ctx, runner) {
+            Ok(token) => fetch(token, now),
+            Err(e) => Some(Err(e.usage_error(&server.name))),
+        }
+    } else {
+        None
+    };
+    let (usage, source, miss) = match from_endpoint {
+        Some(Ok(reading)) => (Ok(reading), Some(UsageSource::Endpoint), None),
+        // SSH itself failed: asking claude over it would fail the same way.
+        Some(Err(e @ UsageError::Unreachable(_))) => (Err(e), None, None),
+        Some(Err(e)) if r.claude.is_some() => {
+            let cli = usage_cli(server, ctx, runner, now);
+            let source = cli.is_ok().then_some(UsageSource::ServerCli);
+            (cli, source, Some(e))
+        }
+        Some(Err(e)) => (Err(e), None, None),
+        None if r.claude.is_some() => {
+            let cli = usage_cli(server, ctx, runner, now);
+            let source = cli.is_ok().then_some(UsageSource::ServerCli);
+            (cli, source, None)
+        }
+        None => (Err(UsageError::Spawn(format!("no sign-in file and no claude on {}", server.name))), None, None),
+    };
+    r.usage = Some(usage);
+    r.usage_source = source;
+    r.endpoint_miss = miss.filter(|_| source == Some(UsageSource::ServerCli));
+    r
 }
 
 // ---- hooks and the inbox ----
@@ -1397,28 +1576,104 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn reading(pct: u32) -> UsageReading {
+        crate::usage::parse_cli_output(include_str!("../tests/fixtures/pro.json"), at("2026-10-14T01:20:00Z"))
+            .map(|mut r| {
+                if let Some(s) = &mut r.session {
+                    s.pct = pct;
+                }
+                r
+            })
+            .unwrap()
+    }
+
     #[test]
     fn connection_report() {
         let s = server();
-        let r = parse_report(&s, "noise from .profile\nos=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.3 (Claude Code)\ndir=1\ncreds=1\n");
+        let r = parse_report(
+            &s,
+            "noise from .profile\nos=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.3 (Claude Code)\n\
+             dir=1\nclaudedir=1\ncreds=1\ncredsread=1\ninbox=1\nsettings=1\n",
+        );
         assert_eq!(r.os.as_deref(), Some("Linux"));
         assert_eq!(r.claude_version.as_deref(), Some("2.1.3"));
-        assert!(r.passed() && r.dir_exists && r.credentials_file && !r.keychain);
-        assert!(r.lines().iter().all(|l| l.ok));
-        let mac = parse_report(&s, "os=Darwin\nclaude=/opt/homebrew/bin/claude\ndir=1\nkeychain=1\n");
-        assert!(mac.passed());
-        assert!(mac.lines().iter().any(|l| l.text.contains("Keychain")));
+        assert!(r.dir_exists && r.dir_is_claude && r.credentials_readable && r.inbox_writable && r.settings_writable);
+        assert!(!r.passed(), "no usage read yet");
+        let read = TestReport { usage: Some(Ok(reading(45))), usage_source: Some(UsageSource::Endpoint), ..r.clone() };
+        assert!(read.passed());
+        assert!(read.lines().iter().all(|l| l.mark == Mark::Ok), "{:?}", read.lines());
+        assert!(read.lines().iter().any(|l| l.text.contains("5-hour 45 %")));
+
+        // The hooks' checks and an unfamiliar folder only warn.
+        let catches =
+            TestReport { inbox_writable: false, settings_writable: false, dir_is_claude: false, ..read.clone() };
+        assert!(catches.passed());
+        assert_eq!(catches.lines().iter().filter(|l| l.mark == Mark::Warn).count(), 3);
+
+        // No usage: it can't be added, and the line says why.
+        let failed = TestReport { usage: Some(Err(UsageError::TokenRejected)), usage_source: None, ..r.clone() };
+        assert!(!failed.passed());
+        assert!(failed.lines().iter().any(|l| l.mark == Mark::Bad && l.text.starts_with("Couldn't read its usage")));
+        let mac = TestReport { keychain: true, credentials_file: false, ..failed };
+        assert!(mac.lines().iter().any(|l| l.text.contains("security unlock-keychain")));
+
         let missing = parse_report(&s, "os=Linux\nclaude=/usr/local/bin/claude\n");
         assert!(!missing.passed());
-        assert!(missing.lines().iter().any(|l| !l.ok && l.text.contains("doesn't exist")));
-        let nothing = parse_report(&s, "os=Linux\ndir=1\n");
-        assert!(!nothing.passed(), "no way to read usage");
+        assert!(missing.lines().iter().any(|l| l.mark == Mark::Bad && l.text.contains("doesn't exist")));
 
         let f = Fake::new(vec![ssh_failed("Host key verification failed.")]);
         let r = test_connection(&s, &SshContext { share: false, ..ctx() }, &f);
         assert!(r.host_key_unknown() && !r.passed());
         assert_eq!(r.lines().len(), 1);
         assert!(f.last_command().starts_with("sh -lc "));
+    }
+
+    // The test reads usage the way polls do: the endpoint with the
+    // server's token, else claude /usage on the server; never a local one.
+    #[test]
+    fn connection_test_reads_usage() {
+        let c = SshContext { share: false, ..ctx() };
+        let now = at("2026-10-14T01:20:00Z");
+        let look = "os=Linux\nclaude=/usr/bin/claude\ndir=1\nclaudedir=1\ncreds=1\ncredsread=1\ninbox=1\nsettings=1\n";
+        let token = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":99999999999999}}"#;
+        let fixture = include_str!("../tests/fixtures/pro.json");
+
+        // A fresh token: the endpoint answers, nothing runs claude.
+        let f = Fake::new(vec![ok(look), ok(token)]);
+        let asked = std::cell::Cell::new(0);
+        let fetch = |t: Option<crate::oauth::Token>, _| {
+            asked.set(asked.get() + 1);
+            assert_eq!(t.unwrap().access, "t");
+            Some(Ok(reading(12)))
+        };
+        let r = test_connection_with(&server(), &c, &f, now, &fetch);
+        assert!(r.passed(), "{:?}", r.lines());
+        assert_eq!((r.usage_source, asked.get(), f.calls.borrow().len()), (Some(UsageSource::Endpoint), 1, 2));
+
+        // Refused: claude /usage on the server answers instead, and says why.
+        let f = Fake::new(vec![ok(look), ok(token), ok(fixture)]);
+        let r = test_connection_with(&server(), &c, &f, now, &|_, _| Some(Err(UsageError::TokenRejected)));
+        assert!(r.passed());
+        assert_eq!(r.usage_source, Some(UsageSource::ServerCli));
+        assert_eq!(r.endpoint_miss, Some(UsageError::TokenRejected));
+        assert!(f.last_command().contains("-p /usage"));
+
+        // Neither answers: not passed.
+        let f = Fake::new(vec![ok(look), ok(token), Ok(Output { code: Some(1), ..Default::default() })]);
+        let r = test_connection_with(&server(), &c, &f, now, &|_, _| Some(Err(UsageError::TokenExpired)));
+        assert!(!r.passed());
+        assert!(matches!(r.usage, Some(Err(_))));
+
+        // No sign-in file and no claude: nothing to ask, nothing run.
+        let f = Fake::new(vec![ok("os=Linux\ndir=1\n")]);
+        let r = test_connection_with(&server(), &c, &f, now, &|_, _| panic!("no token to send"));
+        assert!(!r.passed());
+        assert_eq!(f.calls.borrow().len(), 1);
+
+        // No folder: no usage read at all.
+        let f = Fake::new(vec![ok("os=Linux\nclaude=/usr/bin/claude\n")]);
+        let r = test_connection_with(&server(), &c, &f, now, &|_, _| panic!("no folder"));
+        assert_eq!((r.usage.is_none(), f.calls.borrow().len()), (true, 1));
     }
 
     // The test script itself, run by a local sh against a fake home.
@@ -1438,6 +1693,34 @@ mod tests {
             .unwrap();
         let r = parse_report(&server(), &String::from_utf8_lossy(&out.stdout));
         assert!(r.os.is_some() && r.dir_exists && r.credentials_file, "{r:?}");
+        assert!(r.dir_is_claude && r.credentials_readable && r.inbox_writable && r.settings_writable, "{r:?}");
+        // The write checks leave nothing behind and make no inbox.
+        assert!(!root.join(".clawdbuddy").exists());
+        let mut left: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, [std::ffi::OsString::from(".claude")]);
+
+        // A read-only home and folder: both write checks fail; an empty
+        // folder isn't recognised as Claude Code's.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(root.join(".claude/.credentials.json")).unwrap();
+            let ro = |p: &std::path::Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+            ro(&root.join(".claude"), 0o555);
+            ro(&root, 0o555);
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(test_script(&server()))
+                .env("HOME", &root)
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            ro(&root, 0o755);
+            ro(&root.join(".claude"), 0o755);
+            let r = parse_report(&server(), &String::from_utf8_lossy(&out.stdout));
+            assert!(r.dir_exists && !r.dir_is_claude && !r.credentials_file, "{r:?}");
+            assert!(!r.inbox_writable && !r.settings_writable, "{r:?}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

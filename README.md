@@ -391,8 +391,16 @@ Claude Code folder on the server (`~/.claude` unless you use another).
   no passwords, and the app stores no secrets.
 - **Test connection** checks the server first. A server this computer has
   never connected to shows its host key's fingerprint; compare it with the
-  server's own before **Trust this server**. **Add** is on once the test
-  passes.
+  server's own before **Trust this server**. The test then reads the
+  account's usage once, the way the app will (from the server's sign-in
+  file, else `claude /usage` run on the server), and shows the percentages.
+  **Add** is on once that reading works. It also warns, without stopping
+  you, when the hooks couldn't write their files on the server or install
+  into its `settings.json`, or when the folder doesn't look like Claude
+  Code's. On a Mac server the sign-in is in its Keychain, which is usually
+  locked over SSH; the test says so if that stops the reading.
+- A server added by hand in the config file shows **Not tested** until its
+  row's **Test** passes.
 - **The server needs** a POSIX shell (`sh`) and Claude Code signed in.
   Nothing else is installed there.
 - **Install hooks** on the server's row (or on the **Hooks** page) shows the

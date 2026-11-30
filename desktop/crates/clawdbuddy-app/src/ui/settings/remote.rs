@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use clawdbuddy_core::remote::{self, HostKeys, RemoteServer, Runner, SshContext, TestReport};
+use clawdbuddy_core::remote::{self, HostKeys, Mark, RemoteServer, Runner, SshContext, TestReport};
 use gpui::{App, Subscription, Window};
 
 use super::*;
@@ -59,6 +59,19 @@ pub(super) struct RemoteForm {
     _subs: Vec<Subscription>,
 }
 
+/// A listed server's connection test, from its row's Test button.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum RowTest {
+    /// Running (and reading the host key if it is unknown).
+    Testing,
+    /// The host key, to show before trusting it.
+    HostKey(HostKeys),
+    /// What the test found.
+    Report(TestReport),
+    /// The test couldn't run (the scan or the trust failed).
+    Failed(String),
+}
+
 /// A server's hooks as last checked (`status: None`: being checked).
 pub(super) struct HookCheck {
     server: RemoteServer,
@@ -79,6 +92,8 @@ pub(super) struct RemoteState {
     removing: Option<String>,
     /// The last action's outcome.
     msg: Option<(Tone, String)>,
+    /// Listed servers' connection tests, by name.
+    pub(super) tests: HashMap<String, RowTest>,
 }
 
 /// Stands in for `ssh` in tests: every command fails as if `ssh` weren't
@@ -219,6 +234,7 @@ impl SettingsView {
             let name = name.to_owned();
             v.save(|s, _| s.remotes.retain(|r| r.name != name));
             v.remote.hooks.remove(&name);
+            v.remote.tests.remove(&name);
         };
         if !uninstall {
             forget(self, name);
@@ -397,7 +413,8 @@ impl SettingsView {
 
     /// Save the tested server and close the form.
     fn add_remote(&mut self, cx: &mut Context<Self>) {
-        let Some(server) = self.add_ready(cx) else { return };
+        let Some(mut server) = self.add_ready(cx) else { return };
+        server.tested = true;
         let name = server.name.clone();
         self.save(|s, _| s.remotes.push(server));
         if self.settings.remotes.iter().any(|s| s.name == name) {
@@ -406,6 +423,61 @@ impl SettingsView {
                 Some((Tone::Ok, format!("{name} added. Install its hooks so Clawd sees its sessions and alerts.")));
             self.check_remote_hooks(Some(&name), cx);
         }
+    }
+
+    /// Test a listed server (its row's Test button), off the UI thread. A
+    /// pass marks it tested in the config.
+    pub(super) fn test_listed(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(server) = self.settings.remotes.iter().find(|s| s.name == name).cloned() else { return };
+        self.remote.tests.insert(server.name.clone(), RowTest::Testing);
+        let (ctx, runner) = self.ssh();
+        run_blocking(
+            cx,
+            move || {
+                let report = remote::test_connection(&server, &ctx, &*runner);
+                let keys = report.host_key_unknown().then(|| remote::scan_host_key(&server, &*runner));
+                (server, report, keys)
+            },
+            move |v, (server, report, keys), _| {
+                let test = match keys {
+                    Some(Ok(keys)) => RowTest::HostKey(keys),
+                    Some(Err(e)) => RowTest::Failed(e.message(&server.name)),
+                    None => {
+                        if report.passed() && !server.tested {
+                            let name = server.name.clone();
+                            v.save(|s, _| {
+                                if let Some(r) = s.remotes.iter_mut().find(|r| r.name == name) {
+                                    r.tested = true;
+                                }
+                            });
+                        }
+                        RowTest::Report(report)
+                    }
+                };
+                v.remote.tests.insert(server.name, test);
+            },
+        );
+    }
+
+    /// Trust the host key a row's test showed, then test again.
+    fn trust_listed(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(RowTest::HostKey(keys)) = self.remote.tests.remove(name) else { return };
+        self.remote.tests.insert(name.to_owned(), RowTest::Testing);
+        let ctx = SshContext::new(&self.paths);
+        let name = name.to_owned();
+        run_blocking(
+            cx,
+            move || remote::trust_host_key(&ctx, &keys),
+            move |v, r, cx| match r {
+                Ok(()) => v.test_listed(&name, cx),
+                Err(e) => {
+                    v.remote.tests.insert(
+                        name,
+                        RowTest::Failed(format!("Couldn't save the host key. {}", errors::io_message(&e))),
+                    );
+                }
+            },
+        );
     }
 
     fn choose_key(&mut self, cx: &mut Context<Self>) {
@@ -513,22 +585,7 @@ impl SettingsView {
                 );
             }
             FormTest::Report { report, .. } => {
-                let mut lines = div().flex().flex_col().gap(px(4.));
-                for l in report.lines() {
-                    lines = lines.child(
-                        div()
-                            .flex()
-                            .items_start()
-                            .gap(px(8.))
-                            .child(div().mt(px(2.)).child(if l.ok {
-                                icon("check", 14., t.ok)
-                            } else {
-                                icon("x", 14., t.bad)
-                            }))
-                            .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(t.text).child(l.text)),
-                    );
-                }
-                card = card.child(lines);
+                card = card.child(report_lines(t, report));
                 if stale {
                     card = card.child(caption(t, "The fields changed since this test. Test again to add the server."));
                 } else if !report.passed() {
@@ -607,6 +664,9 @@ impl SettingsView {
             if active.as_deref() == Some(key.as_str()) {
                 chips.push(("On device", Tone::Ok));
             }
+            if !s.tested {
+                chips.push(("Not tested", Tone::Warn));
+            }
             let hooks = self.remote_hook_status(&s.name);
             let hook_note = match hooks {
                 None => "Checking hooks…".to_owned(),
@@ -667,6 +727,22 @@ impl SettingsView {
                     },
                 ));
             }
+            let testing = matches!(self.remote.tests.get(&name), Some(RowTest::Testing));
+            let me = cx.entity().downgrade();
+            let tn = name.clone();
+            row = row.child(button(
+                t,
+                SharedString::from(format!("remote-test-{row_i}")),
+                if testing { "Testing…" } else { "Test" },
+                ButtonKind::Small,
+                !busy && !testing,
+                move |_, _, cx| {
+                    let _ = me.update(cx, |v, cx| {
+                        v.test_listed(&tn, cx);
+                        cx.notify();
+                    });
+                },
+            ));
             let me = cx.entity().downgrade();
             let rm = name.clone();
             row = row.child(button(
@@ -691,6 +767,9 @@ impl SettingsView {
                 .py(px(12.))
                 .when(row_i > 0, |r| r.border_t_1().border_color(t.line))
                 .child(row);
+            if let Some(test) = self.remote.tests.get(&name) {
+                cell = cell.child(self.row_test_view(t, &name, test, cx));
+            }
             if self.remote.removing.as_deref() == Some(name.as_str()) {
                 // Hooks left on a server write files nobody reads: offer to
                 // take them off, unless there are none.
@@ -888,6 +967,71 @@ impl SettingsView {
     }
 }
 
+impl SettingsView {
+    /// A listed server's test, under its row.
+    fn row_test_view(&self, t: &Theme, name: &str, test: &RowTest, cx: &mut Context<Self>) -> gpui::Div {
+        let boxed = div().flex().flex_col().gap(px(8.)).px(px(12.)).py(px(10.)).rounded(px(R_S)).bg(t.bg);
+        match test {
+            RowTest::Testing => boxed.child(caption(t, "Testing the connection and reading usage…")),
+            RowTest::Failed(e) => boxed.child(div().text_size(px(13.)).text_color(t.bad).child(e.clone())),
+            RowTest::HostKey(keys) => {
+                let me = cx.entity().downgrade();
+                let n = name.to_owned();
+                boxed
+                    .child(caption(
+                        t,
+                        "ClawdBuddy hasn't seen this server's host key. Compare these fingerprints with the \
+                         server's own (ssh-keygen -lf on its /etc/ssh/ssh_host_*_key.pub) before you trust it.",
+                    ))
+                    .children(keys.fingerprints.iter().map(|f| mono(t, f.clone())))
+                    .child(div().flex().child(button(
+                        t,
+                        SharedString::from(format!("remote-row-trust-{name}")),
+                        "Trust this server",
+                        ButtonKind::Small,
+                        true,
+                        move |_, _, cx| {
+                            let _ = me.update(cx, |v, cx| {
+                                v.trust_listed(&n, cx);
+                                cx.notify();
+                            });
+                        },
+                    )))
+            }
+            RowTest::Report(report) => {
+                let boxed = boxed.child(report_lines(t, report));
+                if report.passed() {
+                    boxed
+                } else {
+                    boxed.child(caption(t, "Fix what's marked, then test again."))
+                }
+            }
+        }
+    }
+}
+
+/// A test's lines: a check for good news, a dash for a catch that doesn't
+/// stop the server being added, a cross for a problem.
+fn report_lines(t: &Theme, report: &TestReport) -> gpui::Div {
+    let mut lines = div().flex().flex_col().gap(px(4.));
+    for l in report.lines() {
+        let mark = match l.mark {
+            Mark::Ok => icon("check", 14., t.ok),
+            Mark::Warn => icon("minus", 14., t.warn),
+            Mark::Bad => icon("x", 14., t.bad),
+        };
+        lines = lines.child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(div().mt(px(2.)).child(mark))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(t.text).child(l.text)),
+        );
+    }
+    lines
+}
+
 /// A small outlined tag beside a row's name ("Codex", "Server").
 pub(super) fn tag(t: &Theme, text: &'static str) -> impl IntoElement {
     div()
@@ -936,7 +1080,11 @@ mod tests {
                         });
                     }
                     if cmd.contains("os=%s") {
-                        ok("os=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.0 (Claude Code)\ndir=1\ncreds=1\n")
+                        ok("os=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.0 (Claude Code)\ndir=1\n\
+                            claudedir=1\ninbox=1\nsettings=1\n")
+                    } else if cmd.contains("-p /usage") {
+                        // No sign-in file: the test reads usage with claude /usage there.
+                        ok(include_str!("../../../../clawdbuddy-core/tests/fixtures/pro.json"))
                     } else {
                         ok("@@absent\n")
                     }
@@ -955,6 +1103,32 @@ mod tests {
 
     // Fill the form, meet the unknown host key, trust it, pass the test,
     // add: Add is only on for the tested values.
+    // A server written into the config by hand shows as not tested; its
+    // row's Test runs the same test as the form, and a pass is remembered.
+    #[gpui::test]
+    fn a_hand_added_server_is_tested_from_its_row(cx: &mut TestAppContext) {
+        let paths = super::super::tests::home("remote-row-test");
+        let mut cfg = std::fs::read_to_string(&paths.config_file).unwrap();
+        cfg.push_str("remotes = lab\nremote_lab_host = lab.lan\nremote_lab_user = me\n");
+        std::fs::write(&paths.config_file, cfg).unwrap();
+        std::fs::write(paths.state_dir.join("known_hosts"), HOST_KEY).unwrap();
+        let p = paths.clone();
+        let fake: SharedRunner = Arc::new(FakeServer { state: paths.state_dir.clone() });
+        let (view, cx) = cx.add_window_view(move |_, cx| SettingsView::with_runner(p, Page::Accounts, false, fake, cx));
+        cx.simulate_resize(gpui::size(px(900.), px(1600.)));
+        view.read_with(cx, |v, _| assert!(!v.settings.remotes[0].tested));
+        click(cx, "remote-test-1");
+        view.read_with(cx, |v, _| {
+            let Some(RowTest::Report(r)) = v.remote.tests.get("lab") else { panic!("no report") };
+            assert!(r.passed(), "{:?}", r.lines());
+            assert_eq!(r.usage_source, Some(remote::UsageSource::ServerCli));
+            assert!(v.settings.remotes[0].tested);
+        });
+        let cfg = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert!(cfg.contains("remote_lab_tested = 1"), "{cfg}");
+        let _ = std::fs::remove_dir_all(&paths.home);
+    }
+
     #[gpui::test]
     fn add_is_enabled_by_a_passing_test_of_these_values(cx: &mut TestAppContext) {
         let paths = super::super::tests::home("remote-form");
@@ -992,6 +1166,7 @@ mod tests {
         let cfg = std::fs::read_to_string(&paths.config_file).unwrap();
         assert!(cfg.contains("remotes = lab"), "{cfg}");
         assert!(cfg.contains("remote_lab_host = lab.lan"), "{cfg}");
+        assert!(cfg.contains("remote_lab_tested = 1"), "added after a passing test: {cfg}");
         view.read_with(cx, |v, _| {
             assert!(v.remote.form.is_none());
             assert_eq!(v.settings.remotes.len(), 1);

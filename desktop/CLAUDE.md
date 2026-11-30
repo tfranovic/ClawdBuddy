@@ -371,6 +371,26 @@ like local accounts.
   always: `payload::pick_accounts`, `ac_entry`), `ai` and, with the team
   view on, `ta`. `Payload::encode` drops `ac`/`ai`/`ta` after `lt` and
   before `tm`/`tx`; `ta` never goes without `ac` and `tm`.
+- **Window** (`ui/settings/remote.rs`, part of `SettingsView`): the
+  Accounts page's "Add remote server…" opens an inline form of
+  `ui::text_input::TextInput` fields (Name, Host or IP, Port, User, Key file
+  with a file picker, folder). "Test connection" runs `test_connection` and,
+  on `HostKeyUnknown`, `scan_host_key` in the same background task; the
+  fingerprints show with "Trust this server" (`trust_host_key`, then the
+  test again). "Add" is on only while the last passing test is of the
+  fields as they are now (`add_ready`); it saves through `write_settings`.
+  Server rows: a Server tag, the status chip from `StatusSnapshot.remotes`
+  and the account's `errors` entry (`dir` = `ssh://<name>`), On device, the
+  hook state, Install/Update hooks (the same diff view as folders,
+  `diff_view`) and Remove, which asks whether to take the hooks off the
+  server too (`plan_uninstall` + `apply`; on failure the server stays). The
+  Hooks page lists the servers after the folders (not in the wizard; the
+  `pending_hooks` / `installed_hooks` counts stay local). **No SSH on the
+  UI thread or in `reload`**: every call goes through `run_blocking`; hook
+  statuses (`RemoteState.hooks`) are fetched when Accounts or Hooks comes
+  up, after an action, on "Check again", and for a server new to a
+  re-read config. `SettingsView::with_runner` takes the `Runner`; tests get
+  `NoSsh` (every call fails) from `with_usb`, or a fake.
 
 ## Cadence and backoff
 
@@ -505,7 +525,17 @@ like local accounts.
   `porting-a-board` skill.
 - **GPUI gotcha:** don't `observe_window_appearance` on X11 (0.2.2 redraws
   inside the portal callback and panics); the root polls the appearance.
+- Text fields: `ui::text_input::TextInput`, an entity with its own focus
+  (typing via `key_char`, Backspace, paste of the first line, an optional
+  length limit and `CharFilter`, the caret at the end). It emits
+  `TextInputEvent` (`Changed`, `Submit` on Enter, `Cancel` on Escape,
+  `Next`/`Prev` on Tab/Shift-Tab); the owning form moves focus. No IME, no
+  cursor movement or selection. The Device page's hex colour field predates
+  it and keeps its own handling.
 - UI work without hardware: `cargo run -p clawdbuddy-app --example demo --
   --page device` opens the window with a fake board, live status and local
   release. Point `HOME`/`XDG_CACHE_HOME` at a scratch dir (it writes there).
+  `--remote` adds two servers behind a fake `ssh` (`work` connected with
+  hooks, `gpu` unreachable); `--remote-form filled|hostkey|report` opens the
+  add form, `--remote-preview` the review of `work`'s hook install.
   Screenshots: `capturing-desktop-screenshots` skill.

@@ -8,6 +8,7 @@ pub mod flasher;
 pub mod overview;
 pub mod settings;
 pub mod setup;
+pub mod text_input;
 pub mod theme;
 pub mod update;
 pub mod widgets;

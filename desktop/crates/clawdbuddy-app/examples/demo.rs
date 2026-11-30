@@ -37,8 +37,16 @@
 //! `--accounts retrying` adds a second account that is being rate-limited;
 //! `--refresh` shows the Overview's refresh button waiting out the
 //! per-account gap, or mid-check.
+//!
+//! `--remote` adds two remote servers answered by a fake `ssh` (nothing
+//! leaves the machine): `work`, connected, on the device, hooks installed;
+//! `gpu`, unreachable, no hooks. `--remote-form filled|hostkey|report`
+//! opens the Accounts page's "Add remote server" form for `lab`: filled
+//! in, after a test that met an unknown host key, or after a passing test.
+//! `--remote-preview` opens the review of `gpu`'s hook install.
 
-use std::sync::Arc;
+use std::ffi::OsString;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clawdbuddy_app::ipc::{self, FirmwareRecord, StatusSnapshot};
@@ -103,6 +111,62 @@ impl FlashHardware for FakeBoard {
     }
 }
 
+/// Stands in for `ssh`, `ssh-keyscan` and `ssh-keygen` (`--remote`):
+/// `10.0.0.5` (work) has its hooks, `gpu.lan` refuses the connection,
+/// `lab.lan` (the form's) passes the test once its host key is trusted.
+/// Settings files live in memory, by host.
+struct FakeSsh {
+    state: std::path::PathBuf,
+    files: Mutex<std::collections::HashMap<String, String>>,
+}
+
+const LAB_KEY: &str = "lab.lan ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemo\n";
+
+impl clawdbuddy_core::remote::Runner for FakeSsh {
+    fn run(
+        &self,
+        program: &str,
+        args: &[OsString],
+        stdin: Option<&[u8]>,
+        _: Duration,
+    ) -> std::io::Result<clawdbuddy_core::remote::Output> {
+        use clawdbuddy_core::remote::Output;
+        std::thread::sleep(Duration::from_millis(400));
+        let ok = |s: String| Ok(Output { code: Some(0), stdout: s.into_bytes(), ..Default::default() });
+        match program {
+            "ssh-keyscan" => return ok(LAB_KEY.into()),
+            "ssh-keygen" => {
+                return ok("256 SHA256:m3Dq1V0Zb6c9nKx2LwP4yTn8fJr5HsGe7uQaXo1iCkE lab.lan (ED25519)\n".into())
+            }
+            _ => {}
+        }
+        let host = args.iter().rev().nth(1).map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+        let cmd = args.last().map(|c| c.to_string_lossy().into_owned()).unwrap_or_default();
+        let refuse = |why: &str| Ok(Output { code: Some(255), stderr: why.as_bytes().to_vec(), ..Default::default() });
+        if host == "gpu.lan" {
+            return refuse("ssh: connect to host gpu.lan port 22: Connection refused");
+        }
+        let known = std::fs::read_to_string(self.state.join("known_hosts")).unwrap_or_default();
+        if host == "lab.lan" && !known.contains(LAB_KEY.trim()) {
+            return refuse("Host key verification failed.");
+        }
+        if cmd.contains("os=%s") {
+            return ok(
+                "os=Linux\nclaude=/home/me/.local/bin/claude\nversion=2.1.12 (Claude Code)\ndir=1\ncreds=1\n".into()
+            );
+        }
+        let mut files = self.files.lock().unwrap();
+        if cmd.contains("@@absent") {
+            return ok(match files.get(&host) {
+                Some(f) => format!("@@file\n{f}"),
+                None => "@@absent\n".into(),
+            });
+        }
+        files.insert(host, String::from_utf8_lossy(stdin.unwrap_or_default()).into_owned());
+        ok(String::new())
+    }
+}
+
 fn arg(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
 }
@@ -141,10 +205,16 @@ struct FakeUsage {
     resets: u32,
     fable: Option<u32>,
     week_pct: Option<u32>,
+    /// `--remote`: the servers' links, `work` on the device.
+    remote: bool,
 }
 
+/// `--remote`'s two servers in the config.
+const REMOTE_CONFIG: &str = "remotes = work, gpu\nremote_work_host = 10.0.0.5\nremote_work_user = me\n\
+remote_work_key = ~/.ssh/id_work\nremote_gpu_host = gpu.lan\nremote_gpu_user = me\nremote_gpu_dir = ~/.claude-gpu\n";
+
 fn fake_status(paths: &Paths, retrying: bool, refresh: Option<String>, usage: FakeUsage) {
-    let FakeUsage { session, codex, resets, fable, week_pct } = usage;
+    let FakeUsage { session, codex, resets, fable, week_pct, remote } = usage;
     // `idle`: session not started; `week`: no 5-hour limit (verified Ultra).
     let idle = session.as_deref() == Some("idle");
     let week = session.as_deref() == Some("week");
@@ -195,6 +265,23 @@ fn fake_status(paths: &Paths, retrying: bool, refresh: Option<String>, usage: Fa
             polling: refresh.as_deref() == Some("checking"),
             ..Default::default()
         };
+        if remote {
+            use clawdbuddy_core::remote::LinkStatus;
+            let gpu_down =
+                "Can't reach gpu: the connection was refused. Check the host and port, and that SSH runs there.";
+            snap.account = Some("ssh://work".into());
+            snap.remotes = vec![
+                LinkStatus {
+                    name: "work".into(),
+                    connected: true,
+                    connected_since: Some(started - 3600),
+                    last_ok_at: Some(now - 4),
+                    last_error: None,
+                },
+                LinkStatus { name: "gpu".into(), last_error: Some(gpu_down.into()), ..Default::default() },
+            ];
+            snap.errors.push(ipc::AccountError { dir: "ssh://gpu".into(), message: gpu_down.into(), retrying: true });
+        }
         if codex_shown {
             snap = StatusSnapshot {
                 account: Some(paths.home.join(".codex").display().to_string()),
@@ -260,6 +347,7 @@ fn main() {
                 resets: arg(&args, "--resets").and_then(|n| n.parse().ok()).unwrap_or(3),
                 fable: arg(&args, "--fable").and_then(|p| p.parse().ok()),
                 week_pct: arg(&args, "--week").and_then(|p| p.parse().ok()),
+                remote: args.iter().any(|a| a == "--remote"),
             },
         );
         let _ = ipc::save_firmware_record(&paths, &FirmwareRecord { env: ENV.into(), ver: OLD_VERSION.into() });
@@ -293,6 +381,31 @@ fn main() {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&paths.config_file).unwrap();
         writeln!(f, "skipped_firmware = {VERSION}").unwrap();
     }
+    let remote_form = arg(&args, "--remote-form");
+    let remote_preview = args.iter().any(|a| a == "--remote-preview");
+    let mut ssh_files = std::collections::HashMap::new();
+    if args.iter().any(|a| a == "--remote") {
+        // The servers replace any from an earlier run.
+        let cfg = std::fs::read_to_string(&paths.config_file).unwrap_or_default();
+        let kept: String = cfg.lines().filter(|l| !l.starts_with("remote")).map(|l| format!("{l}\n")).collect();
+        std::fs::create_dir_all(paths.config_file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.config_file, kept + REMOTE_CONFIG).unwrap();
+        if !remote_preview {
+            use clawdbuddy_app::hooks::install::{merge_form, Form};
+            ssh_files.insert("10.0.0.5".to_owned(), merge_form(None, &Form::Remote).unwrap());
+        }
+    }
+    // The form's server is trusted once it has passed its test.
+    let known_hosts = paths.state_dir.join("known_hosts");
+    match remote_form.as_deref() {
+        Some("report") => std::fs::write(&known_hosts, LAB_KEY).unwrap(),
+        Some(_) => {
+            let _ = std::fs::remove_file(&known_hosts);
+        }
+        None => {}
+    }
+    let ssh: Arc<dyn clawdbuddy_core::remote::Runner + Send + Sync> =
+        Arc::new(FakeSsh { state: paths.state_dir.clone(), files: Mutex::new(ssh_files) });
     // A taller window, so a long page fits one screenshot.
     let app_update = arg(&args, "--app-update");
     let height = arg(&args, "--height").and_then(|h| h.parse::<f32>().ok());
@@ -302,7 +415,7 @@ fn main() {
         let p = paths.clone();
         let hw: Arc<dyn FlashHardware> = Arc::new(FakeBoard { kind: board });
         let overview = cx.new(|cx| OverviewView::new(p.clone(), cx));
-        let settings = cx.new(|cx| SettingsView::with_usb(p.clone(), Page::Device, false, cx));
+        let settings = cx.new(|cx| SettingsView::with_runner(p.clone(), Page::Device, false, ssh, cx));
         let flasher = cx.new(|cx| FlasherView::with_hardware(p.clone(), Some(manifest), hw, cx));
         let app = AppView::build(p, page, overview, settings.clone(), flasher.clone(), window, cx);
         // `--app-update` offers the fake release as an app update too, with
@@ -333,6 +446,19 @@ fn main() {
         }
         if advanced {
             settings.update(cx, |s, cx| s.show_advanced(true, cx));
+        }
+        if let Some(state) = remote_form {
+            let mut lab = clawdbuddy_core::remote::RemoteServer::new("lab", "lab.lan", "me");
+            lab.key = Some(paths.home.join(".ssh/id_lab"));
+            settings.update(cx, |s, cx| {
+                s.open_remote_form(Some(&lab), window, cx);
+                if state != "filled" {
+                    s.test_remote(cx);
+                }
+            });
+        }
+        if remote_preview {
+            settings.update(cx, |s, cx| s.review_remote_hooks("work", cx));
         }
         if hooks_preview {
             settings.update(cx, |s, cx| s.review_hook_install(cx));

@@ -42,6 +42,8 @@ use crate::ipc::{self, AppCommand, FirmwareRecord, StatusSnapshot};
 use crate::tilde;
 use crate::Page;
 
+mod remote;
+
 struct HookRow {
     dir: PathBuf,
     status: HookStatus,
@@ -143,6 +145,10 @@ pub struct SettingsView {
     /// The Update page's view: a newer app release shows as a pill beside
     /// the Settings heading.
     update: Option<Entity<UpdateView>>,
+    /// Runs `ssh` for the remote servers (a stand-in in tests and the demo).
+    runner: remote::SharedRunner,
+    /// The servers' form, hook checks and pending changes.
+    remote: remote::RemoteState,
 }
 
 impl EventEmitter<Navigate> for SettingsView {}
@@ -164,7 +170,24 @@ impl SettingsView {
     }
 
     /// [`SettingsView::new`]; `usb: false` never touches serial ports (tests).
+    /// In tests no `ssh` runs: every remote call fails.
     pub fn with_usb(paths: Paths, page: Page, usb: bool, cx: &mut Context<Self>) -> Self {
+        #[cfg(not(test))]
+        let runner: remote::SharedRunner = std::sync::Arc::new(clawdbuddy_core::remote::SystemRunner);
+        #[cfg(test)]
+        let runner: remote::SharedRunner = std::sync::Arc::new(remote::NoSsh);
+        Self::with_runner(paths, page, usb, runner, cx)
+    }
+
+    /// [`SettingsView::with_usb`] with `runner` standing in for `ssh`,
+    /// `ssh-keyscan` and `ssh-keygen` (the demo's fake servers, tests).
+    pub fn with_runner(
+        paths: Paths,
+        page: Page,
+        usb: bool,
+        runner: std::sync::Arc<dyn clawdbuddy_core::remote::Runner + Send + Sync>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(REFRESH).await;
             if this.update(cx, |v, cx| v.tick(cx)).is_err() {
@@ -210,6 +233,8 @@ impl SettingsView {
             follow_os: false,
             ticks: 0,
             update: None,
+            runner,
+            remote: remote::RemoteState::default(),
         };
         v.reload();
         v.show(page, false, cx);
@@ -230,6 +255,11 @@ impl SettingsView {
         self.sync_appearance();
         self.embedded = embedded;
         self.reload();
+        // The servers' hooks, asked again each time a page listing them
+        // comes up (over SSH, off the UI thread).
+        if matches!(page, Page::Accounts | Page::Hooks) && !embedded && self.remote.preview.is_none() {
+            self.check_remote_hooks(None, cx);
+        }
         // Every time the page comes up: the board may have been flashed since
         // it was last asked.
         if page == Page::Device && self.usb && !self.device.probing {
@@ -336,8 +366,13 @@ impl SettingsView {
         self.sync_appearance();
         // Pick up hand edits and other windows' changes every few seconds,
         // but never under an open diff preview.
-        if self.ticks.is_multiple_of(6) && self.preview.is_none() {
+        if self.ticks.is_multiple_of(6) && self.preview.is_none() && self.remote.preview.is_none() {
             self.reload();
+            // A server new to the file gets its hooks checked, off the UI
+            // thread; known ones aren't asked again.
+            if self.visible && !self.embedded && matches!(self.page, Page::Accounts | Page::Hooks) {
+                self.sync_remote_hooks(cx);
+            }
         }
         // Notice a board being plugged in (only while the Device page is up,
         // so it never competes with the flasher for the port).
@@ -1503,16 +1538,29 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .child(div().flex().items_center().justify_between().child(heading(t, "Accounts")).child(button(
-                t,
-                "add-dir",
-                "Add account folder…",
-                ButtonKind::Small,
-                true,
-                move |_, _, cx| {
-                    let _ = me.update(cx, |v, cx| v.add_account(cx));
-                },
-            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(heading(t, "Accounts")))
+                    .child(button(t, "add-dir", "Add account folder…", ButtonKind::Small, true, move |_, _, cx| {
+                        let _ = me.update(cx, |v, cx| v.add_account(cx));
+                    }))
+                    .child(button(
+                        t,
+                        "add-remote",
+                        "Add remote server…",
+                        ButtonKind::Small,
+                        self.remote.form.is_none(),
+                        {
+                            let me = cx.entity().downgrade();
+                            move |_, window, cx| {
+                                let _ = me.update(cx, |v, cx| v.open_remote_form(None, window, cx));
+                            }
+                        },
+                    )),
+            )
             .child(para(
                 t,
                 "The default Claude Code folder is ~/.claude. Add a config folder for each other account you want \
@@ -1522,7 +1570,7 @@ impl SettingsView {
             .child(caption(
                 t,
                 "Codex accounts are a trial. ~/.codex is found on its own; add other Codex folders (the ones with an \
-                 auth.json) the same way.",
+                 auth.json) the same way. A remote server is a Claude Code account on another machine, read over SSH.",
             ))
             .when_some(self.snap.as_ref(), |d, snap| {
                 d.child(caption(
@@ -1535,6 +1583,9 @@ impl SettingsView {
                     },
                 ))
             });
+        if let Some(form) = self.remote_form_card(t, cx) {
+            pane = pane.child(form);
+        }
         let active = self.snap.as_ref().and_then(|s| s.account.clone());
         let errors: Vec<ipc::AccountError> = self.snap.as_ref().map(|s| s.errors.clone()).unwrap_or_default();
         // The last Claude folder can't be removed; Codex folders always can.
@@ -1543,6 +1594,7 @@ impl SettingsView {
         let rows = self.settings.config_dirs.iter().map(|d| (d.clone(), false));
         let rows: Vec<(PathBuf, bool)> =
             rows.chain(self.settings.codex_dirs.iter().map(|d| (d.clone(), true))).collect();
+        let locals = rows.len();
         for (i, (d, codex)) in rows.into_iter().enumerate() {
             let ds = d.display().to_string();
             let err = errors.iter().find(|e| e.dir == ds).cloned();
@@ -1583,18 +1635,7 @@ impl SettingsView {
                                             .text_size(px(13.))
                                             .child(tilde(&ds, &self.paths.home)),
                                     )
-                                    .when(codex, |r| {
-                                        r.child(
-                                            div()
-                                                .px(px(7.))
-                                                .rounded(px(R_S))
-                                                .border_1()
-                                                .border_color(t.line)
-                                                .text_size(px(11.5))
-                                                .text_color(t.mute)
-                                                .child("Codex"),
-                                        )
-                                    }),
+                                    .when(codex, |r| r.child(remote::tag(t, "Codex"))),
                             )
                             .when(!meta.is_empty(), |d| {
                                 d.child(div().text_size(px(12.5)).text_color(t.mute).child(meta))
@@ -1620,6 +1661,7 @@ impl SettingsView {
                     )),
             );
         }
+        let list = self.remote_account_rows(t, list, locals, cx);
         pane = pane.child(list).child(caption(
             t,
             if only_one {
@@ -1629,6 +1671,9 @@ impl SettingsView {
                 "Removing a folder stops monitoring it; its files and installed hooks stay in place."
             },
         ));
+        if let Some(f) = self.remote_hooks_footer(t, cx) {
+            pane = pane.child(f);
+        }
         if self.snap.is_none() {
             pane = pane.child(notice(t, Tone::Plain, not_running_text()));
         }
@@ -1644,46 +1689,13 @@ impl SettingsView {
                  without hooks.",
             ))
         });
-        let busy = self.preview.is_some();
+        let busy = self.remote_busy();
         // With one account to change, the review button below is the only
         // entry point; rows keep their own actions when there are several.
         let single = self.pending_hooks() == 1;
         let mut list = div().flex().flex_col().rounded(px(R_M)).border_1().border_color(t.line);
         for (i, row) in self.hooks.iter().enumerate() {
-            let (meta, chip, action): (String, (&str, Tone), Option<(&str, HookAction)>) = match &row.status {
-                HookStatus::Installed => (
-                    format!("{} hooks installed", HOOKS.len()),
-                    ("Installed", Tone::Ok),
-                    Some(("Review removal", HookAction::Remove)),
-                ),
-                HookStatus::Missing => (
-                    "ClawdBuddy hooks are not installed. Other hooks are kept.".into(),
-                    ("Not installed", Tone::Plain),
-                    Some(("Review install", HookAction::Install)),
-                ),
-                HookStatus::Legacy => (
-                    "Uses attention-hook.sh. Update to the built-in ClawdBuddy hooks.".into(),
-                    ("Legacy hooks", Tone::Warn),
-                    Some(("Review update", HookAction::Install)),
-                ),
-                HookStatus::Stale(old) => (
-                    if let Some(u) = clawdbuddy_core::launch::unstable(Path::new(old)) {
-                        format!("Runs {}, {}.", tilde(old, &self.paths.home), u.location())
-                    } else if Path::new(old).exists() {
-                        format!("Uses another ClawdBuddy executable: {}.", tilde(old, &self.paths.home))
-                    } else {
-                        format!("Runs {}, which no longer exists.", tilde(old, &self.paths.home))
-                    },
-                    ("Out of date", Tone::Warn),
-                    Some(("Review update", HookAction::Install)),
-                ),
-                HookStatus::Partial => (
-                    "Some hooks are missing.".into(),
-                    ("Incomplete", Tone::Warn),
-                    Some(("Review update", HookAction::Install)),
-                ),
-                HookStatus::Unreadable(e) => (e.clone(), ("Unreadable", Tone::Bad), None),
-            };
+            let (meta, chip, action) = hook_row_text(&row.status, false, &self.paths.home);
             let mut r = div()
                 .flex()
                 .items_center()
@@ -1729,6 +1741,10 @@ impl SettingsView {
             }
             list = list.child(r);
         }
+        // Not in the setup wizard: it sets up this computer's accounts.
+        if !self.embedded {
+            list = self.remote_hook_rows(t, list, self.hooks.len(), cx);
+        }
         pane = pane.child(list);
 
         if let Some(p) = &self.preview {
@@ -1766,49 +1782,8 @@ impl SettingsView {
             pane =
                 pane.child(caption(t, "Review before applying. Your original settings are kept in settings.json.bak."));
             for plan in &p.plans {
-                // Diff what changes, not how the file was formatted: compare
-                // against the old file pretty-printed the way it will be saved.
-                let before = plan.before.as_deref().unwrap_or("");
-                let pretty_before = serde_json::from_str::<serde_json::Value>(before)
-                    .ok()
-                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                    .map(|s| s + "\n");
-                let reformatted = pretty_before.as_deref().is_some_and(|p| p.trim() != before.trim());
-                let diff = with_context(line_diff(pretty_before.as_deref().unwrap_or(before), &plan.after), 2);
-                let mut block = div()
-                    .flex()
-                    .flex_col()
-                    .py(px(10.))
-                    .rounded(px(R_S))
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(t.line)
-                    .font_family(FONT_MONO)
-                    .text_size(px(12.))
-                    .line_height(px(18.));
-                for l in diff {
-                    let (sign, text, fg, bg) = match l {
-                        DiffLine::Same(s) => (" ", s, t.mute, None),
-                        DiffLine::Added(s) => ("+", s, t.ok, Some(with_alpha(t.ok, 0.10))),
-                        DiffLine::Removed(s) => ("-", s, t.bad, Some(with_alpha(t.bad, 0.10))),
-                    };
-                    block = block.child(
-                        div()
-                            .flex()
-                            .px(px(12.))
-                            .text_color(fg)
-                            .when_some(bg, |d, bg| d.bg(bg))
-                            .child(div().w(px(16.)).flex_shrink_0().child(sign))
-                            .child(div().flex_1().min_w_0().child(text)),
-                    );
-                }
                 let file = tilde(&plan.path.display().to_string(), &self.paths.home);
-                let what = match (plan.before.is_none(), reformatted) {
-                    (true, _) => format!("{file} (new file)"),
-                    (false, true) => format!("{file} (also re-indented)"),
-                    (false, false) => file,
-                };
-                pane = pane.child(div().flex().flex_col().gap(px(6.)).child(caption(t, what)).child(block));
+                pane = pane.child(diff_view(t, plan.before.as_deref(), &plan.after, file));
             }
         } else {
             let pending: Vec<PathBuf> =
@@ -1822,20 +1797,26 @@ impl SettingsView {
                 (false, 1) => "Review installation".to_string(),
                 (false, n) => format!("Review installation in {n} accounts"),
             };
-            pane = pane.child(div().flex().items_center().gap(px(8.)).when(n > 0, |d| {
-                d.child(button(t, "install-all", label, ButtonKind::Primary, true, move |_, _, cx| {
-                    let pending = pending.clone();
-                    let _ = me1.update(cx, |v, cx| {
-                        v.plan_hooks(HookAction::Install, pending);
-                        cx.notify();
-                    });
-                }))
-            }));
+            pane =
+                pane.child(div().flex().items_center().gap(px(8.)).when(n > 0 && self.remote.preview.is_none(), |d| {
+                    d.child(button(t, "install-all", label, ButtonKind::Primary, true, move |_, _, cx| {
+                        let pending = pending.clone();
+                        let _ = me1.update(cx, |v, cx| {
+                            v.plan_hooks(HookAction::Install, pending);
+                            cx.notify();
+                        });
+                    }))
+                }));
         }
         if let Some((tone, m)) = &self.hook_msg {
             pane = pane.child(notice(t, *tone, m.clone()));
         }
-        if !self.embedded && self.preview.is_none() {
+        if !self.embedded {
+            if let Some(f) = self.remote_hooks_footer(t, cx) {
+                pane = pane.child(f);
+            }
+        }
+        if !self.embedded && self.preview.is_none() && self.remote.preview.is_none() {
             pane = pane.child(self.alert_kinds(t, cx));
         }
         pane
@@ -2161,6 +2142,97 @@ const CONFIG_TEMPLATE: &str = "\
 # config_dirs = ~/.claude, ~/.claude-work
 # heartbeat_interval = 60
 ";
+
+/// A Hooks page row's text for a status: the line under the file, the
+/// chip, and the action. `remote`: a server's file (no local executable to
+/// describe).
+type HookRowText = (String, (&'static str, Tone), Option<(&'static str, HookAction)>);
+
+fn hook_row_text(status: &HookStatus, remote: bool, home: &Path) -> HookRowText {
+    match status {
+        HookStatus::Installed => (
+            format!("{} hooks installed", HOOKS.len()),
+            ("Installed", Tone::Ok),
+            Some(("Review removal", HookAction::Remove)),
+        ),
+        HookStatus::Missing => (
+            "ClawdBuddy hooks are not installed. Other hooks are kept.".into(),
+            ("Not installed", Tone::Plain),
+            Some(("Review install", HookAction::Install)),
+        ),
+        HookStatus::Legacy => (
+            "Uses attention-hook.sh. Update to the built-in ClawdBuddy hooks.".into(),
+            ("Legacy hooks", Tone::Warn),
+            Some(("Review update", HookAction::Install)),
+        ),
+        HookStatus::Stale(_) if remote => (
+            "Runs a ClawdBuddy executable on the server. Update to the hooks for remote servers.".into(),
+            ("Out of date", Tone::Warn),
+            Some(("Review update", HookAction::Install)),
+        ),
+        HookStatus::Stale(old) => (
+            if let Some(u) = clawdbuddy_core::launch::unstable(Path::new(old)) {
+                format!("Runs {}, {}.", tilde(old, home), u.location())
+            } else if Path::new(old).exists() {
+                format!("Uses another ClawdBuddy executable: {}.", tilde(old, home))
+            } else {
+                format!("Runs {}, which no longer exists.", tilde(old, home))
+            },
+            ("Out of date", Tone::Warn),
+            Some(("Review update", HookAction::Install)),
+        ),
+        HookStatus::Partial => {
+            ("Some hooks are missing.".into(), ("Incomplete", Tone::Warn), Some(("Review update", HookAction::Install)))
+        }
+        HookStatus::Unreadable(e) => (e.clone(), ("Unreadable", Tone::Bad), None),
+    }
+}
+
+/// A settings.json change for review: `file` above the changed lines (with
+/// two lines of context). It diffs what changes, not how the file was
+/// formatted: the old file is pretty-printed the way it will be saved.
+fn diff_view(t: &Theme, before: Option<&str>, after: &str, file: String) -> gpui::Div {
+    let old = before.unwrap_or("");
+    let pretty_before = serde_json::from_str::<serde_json::Value>(old)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .map(|s| s + "\n");
+    let reformatted = pretty_before.as_deref().is_some_and(|p| p.trim() != old.trim());
+    let diff = with_context(line_diff(pretty_before.as_deref().unwrap_or(old), after), 2);
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .py(px(10.))
+        .rounded(px(R_S))
+        .bg(t.bg)
+        .border_1()
+        .border_color(t.line)
+        .font_family(FONT_MONO)
+        .text_size(px(12.))
+        .line_height(px(18.));
+    for l in diff {
+        let (sign, text, fg, bg) = match l {
+            DiffLine::Same(s) => (" ", s, t.mute, None),
+            DiffLine::Added(s) => ("+", s, t.ok, Some(with_alpha(t.ok, 0.10))),
+            DiffLine::Removed(s) => ("-", s, t.bad, Some(with_alpha(t.bad, 0.10))),
+        };
+        block = block.child(
+            div()
+                .flex()
+                .px(px(12.))
+                .text_color(fg)
+                .when_some(bg, |d, bg| d.bg(bg))
+                .child(div().w(px(16.)).flex_shrink_0().child(sign))
+                .child(div().flex_1().min_w_0().child(text)),
+        );
+    }
+    let what = match (before.is_none(), reformatted) {
+        (true, _) => format!("{file} (new file)"),
+        (false, true) => format!("{file} (also re-indented)"),
+        (false, false) => file,
+    };
+    div().flex().flex_col().gap(px(6.)).child(caption(t, what)).child(block)
+}
 
 /// Open the config file in the system editor, creating it first if needed.
 fn open_config(path: &std::path::Path, cx: &mut gpui::App) {
@@ -2513,7 +2585,7 @@ mod tests {
 
     use super::*;
 
-    fn home(tag: &str) -> Paths {
+    pub(super) fn home(tag: &str) -> Paths {
         let root = std::env::temp_dir().join(format!("cm-settings-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let paths = Paths::under(&root);

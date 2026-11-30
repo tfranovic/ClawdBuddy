@@ -378,6 +378,33 @@ paper. After updating the app, save the Hooks page once to get the new hooks. Th
 **Accounts** page picks which Claude Code account's usage is shown when you
 have more than one.
 
+### Remote servers
+
+Claude Code running on another machine (a dev box, a GPU server) can show on
+the board too. On the **Accounts** page, **Add remote server…** asks for a
+short name (the board's label for it, up to 8 lower-case letters, digits or
+dashes), the host or IP, the port, the user, an optional key file, and the
+Claude Code folder on the server (`~/.claude` unless you use another).
+
+- **Sign-in is by SSH key only**, through this computer's `ssh` (OpenSSH):
+  your agent, the key file you pick, or what `~/.ssh/config` says. There are
+  no passwords, and the app stores no secrets.
+- **Test connection** checks the server first. A server this computer has
+  never connected to shows its host key's fingerprint; compare it with the
+  server's own before **Trust this server**. **Add** is on once the test
+  passes.
+- **The server needs** a POSIX shell (`sh`) and Claude Code signed in.
+  Nothing else is installed there.
+- **Install hooks** on the server's row (or on the **Hooks** page) shows the
+  change to the server's `settings.json` before writing it, and keeps the
+  original as `settings.json.bak`. The hooks are small `sh` commands that
+  drop each event into `~/.clawdbuddy/inbox` on the server; the app reads
+  that folder over SSH and empties it. **Remove** can take the hooks off the
+  server as well.
+
+Each server's row says whether the app is connected to it; the board shows
+it like any other account.
+
 Everything is stored in `~/.config/clawdbuddy/config`
 (`%LOCALAPPDATA%\ClawdBuddy\config` on Windows). Some keys have no switch in
 the app:
@@ -429,6 +456,9 @@ matching firmware.
 - **Claude Code's list of running sessions** (`~/.claude/sessions`) is read
   to see which sessions are still alive and whether each is busy, idle or
   waiting.
+- **Remote servers** are reached with `ssh`: the app reads their sign-in,
+  hook events and running sessions there, and asks the usage endpoint from
+  this computer.
 - Nothing is sent anywhere except to the board over Bluetooth, and to GitHub
   when the app checks for an update.
 
